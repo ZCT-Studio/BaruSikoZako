@@ -16,7 +16,7 @@ public final class ZstdProvider implements BackendProvider {
     @Override public Map<String, String> defaults() {
         return Map.of("level", "3", "compressionThreads", "1", "writeMode", "incremental",
             "baseline", "", "gcIntervalSeconds", "0", "maxIncrementals", "8",
-            "fullThresholdPercent", "0", "fullIntervalSeconds", "0", "schema", "1");
+            "fullThresholdPercent", "0", "fullIntervalSeconds", "0", "schema", "1", "maxFullBackups", "0");
     }
 
     @Override public List<Command> commands() {
@@ -48,7 +48,14 @@ public final class ZstdProvider implements BackendProvider {
         var rollover = new ZstdRepository.Rollover(Integer.parseInt(values.getOrDefault("maxIncrementals", "8")),
             Integer.parseInt(values.getOrDefault("fullThresholdPercent", "0")),
             ConfigUnits.seconds(values.getOrDefault("fullIntervalSeconds", "0")));
+        int maxFull = Integer.parseInt(values.getOrDefault("maxFullBackups", "0"));
+        if (maxFull < 0) throw new IllegalArgumentException("maxFullBackups must be nonnegative");
         return new Settings() {
+            @Override public int maxFullBackups() { return maxFull; }
+            @Override public java.util.Optional<UUID> configuredBaseline() {
+                return java.util.Optional.ofNullable(baseline);
+            }
+
             @Override public long maintenanceIntervalSeconds() { return gc; }
 
             @Override public boolean supports(String operation) {

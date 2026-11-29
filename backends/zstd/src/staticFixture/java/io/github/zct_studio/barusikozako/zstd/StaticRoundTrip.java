@@ -425,10 +425,26 @@ public final class StaticRoundTrip {
         }
         exerciseDeltaPublicationCrash(repositoryPath, source, stage, full);
         var reference = repositoryPath.resolve("snapshots").resolve(ZstdRepository.directoryName(differential)).resolve("inherited.jsonl");
+        byte[] validReference = Files.readAllBytes(reference);
         Files.writeString(reference, "\n", StandardOpenOption.APPEND);
         try (var repository = ZstdRepository.open(repositoryPath)) {
             expectFailure(() -> engine.verify(repository, differential.id(), LIMITS));
             expectFailure(() -> repository.collectUnreferencedBlocks(100, 1 << 20, () -> {}));
+            expectFailure(() -> repository.deleteSnapshotFamilies(java.util.List.of(full.id()), true, ignored -> {}, () -> {}, () -> {}));
+            Files.write(reference, validReference);
+            var oldest = repository.oldestFullBackups(1, true, 1 << 20);
+            require(oldest.equals(java.util.List.of(full.id())), "retention selected the wrong full backup");
+            expectFailure(() -> repository.deleteSnapshotFamilies(oldest, true, id -> {
+                if (id.equals(differential.id())) throw new IOException("queued rollback");
+            }, () -> {}, () -> {}));
+            engine.verify(repository, full.id(), LIMITS);
+            engine.verify(repository, differential.id(), LIMITS);
+            require(repository.deleteSnapshotFamilies(oldest, true, ignored -> {}, () -> {}, () -> {}) == 3,
+                "cleanup did not remove the full backup, differential and committed crash-fixture increment");
+            var remaining = repository.snapshots(Optional.empty(), 8, 1 << 20).entries();
+            require(remaining.size() == 1, "cleanup affected an unrelated backup");
+            require(engine.verify(repository, remaining.get(0).id(), LIMITS).entries() == 3,
+                "remaining full backup no longer verifies");
         }
         System.out.println("File delta, differential, same-length changes, removals and protected lineage passed.");
     }

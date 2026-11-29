@@ -1,26 +1,35 @@
 # Changelog / 更新日志
 
-This file documents **player-facing** changes and is used directly for GitHub Releases and MOD platform release notes.
-<br> 本文件记录**面向玩家**的改动，内容会直接用于 GitHub Release 与模组平台的更新说明。
-
-Internal-only changes (such as refactoring, build configuration, and documentation maintenance) are not listed.
-<br> 纯内部的调整（重构、构建配置、文档整理等）不在此列出。
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-<br> 本更新日志格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-并遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
-
-Older changelogs are archived by major and minor versions in the [Changelog Archives](changelogs/README.md).
-<br> 旧版本更新日志按主版本号和次版本号归档，详见[更新日志归档](changelogs/README.md)。
-
-Changes to the public API are tracked separately in [CHANGELOG.API.md](CHANGELOG.API.md).
-<br> 公共 API 的改动单独记录在 [CHANGELOG.API.md](CHANGELOG.API.md)。
-
-Sections appear in this order when applicable: **Added / 新增**, **Changed / 变更**, **Deprecated / 弃用**, **Removed / 移除**, **Fixed / 修复**, **Security / 安全**. Performance improvements are listed under **Changed / 变更**.
-<br> 各分类按以上顺序排列，空分类省略；性能优化归入 **Changed / 变更**。
+Please read [CHANGELOG.README.md](CHANGELOG.README.md)!
+<br> 请先阅读 [CHANGELOG.README.md](CHANGELOG.README.md)！
 
 ## [Unreleased / 未发布]
+
+## [1.3.1] - 2026-11-29
+
+### Added / 新增
+
+- Zstd can limit the number of retained full backups with `maxFullBackups`. The default of 0 disables automatic deletion. Removing a full backup also removes snapshots that depend on it.
+<br> Zstd 可通过 `maxFullBackups` 限制保留的全量备份数量。默认值 0 表示关闭自动删除。删除全量备份时也会删除依赖它的快照。
+- Use `/zakobak_zstd clean <count>` to request cleanup of the oldest full backups and their dependants. Use `clean y-<ID>` to confirm or `clean n-<ID>` to cancel the request.
+<br> 使用 `/zakobak_zstd clean <数量>` 请求清理最旧的全量备份和依赖快照，再用 `clean y-<ID>` 确认或 `clean n-<ID>` 取消。
+- Configure whether to keep the displaced world through `recovery.keepAfterRecovery` and `recovery.keepAfterRollback`. Recovery defaults to discarding it after success and rollback defaults to keeping it.
+<br> 通过 `recovery.keepAfterRecovery` 和 `recovery.keepAfterRollback` 设置是否保留被替换的原世界。恢复点恢复成功后默认清理原世界，备份回滚成功后默认保留原世界。
+
+### Changed / 变更
+
+- Universal mod JARs share one bundled Zstd backend across loaders, reducing the download size by about 4.3 MiB.
+<br> 全加载器本体 JAR 共用一份内嵌 Zstd 后端，下载体积减少约 4.3 MiB。
+- Zstd bump to v1.4.0.
+<br> Zstd 版本提升至 v1.4.0。
+
+### Fixed / 修复
+
+- Recovery notices now say the world was recovered and show the selected recovery point time in UTC. Command help lists the current rollback, recovery and Zstd cleanup syntax.
+<br> 恢复提示现在显示世界已恢复，并列出所选恢复点的 UTC 时间。指令帮助同步更新了回滚、恢复和 Zstd 清理用法。
+
+>**_This Changelog is AIGC and verified_**
+><br>**_本次更新日志为AI生成内容，并且经过验证_**
 
 ## [1.3.0] - 2026-11-29
 

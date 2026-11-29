@@ -17,7 +17,7 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
                     long backupIntervalSeconds, boolean captureEnabled, long preparationMillis, int mainThreadBudgetMillis,
                     int fileRetries, int fileRetryDelayMillis, int captureRetries, Consistency consistency,
                     boolean fileCloneAuto, long backupReadBytesPerSecond, String backendKeyword,
-                    boolean parseGitignore, boolean parsePteroignore) {
+                    boolean parseGitignore, boolean parsePteroignore, boolean keepAfterRecovery, boolean keepAfterRollback) {
     private static final String DEFAULTS = """
         # BaruSikoZako Fabric专用服务器开发配置
         schema=1
@@ -48,13 +48,16 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
         ignore.gitignore=false
         # 解析游戏根目录的 .pteroignore，规则路径相对于游戏根目录
         ignore.pteroignore=false
+        recovery.keepAfterRecovery=false
+        recovery.keepAfterRollback=true
         """;
     private static final Set<String> FIELDS = Set.of("schema", "verify.contentBytes", "verify.archiveBytes",
         "verify.entries", "query.manifestBytes", "schedule.intervalSeconds",
         "capture.enabled", "capture.preparationMillis", "capture.pauseMillis", "capture.readOnlyMods", "capture.fileClone",
         "capture.mainThreadBudgetMillis", "capture.fileRetries", "capture.fileRetryDelayMillis",
         "capture.retries", "capture.consistency",
-        "backup.readBytesPerSecond", "backend", "ignore.gitignore", "ignore.pteroignore");
+        "backup.readBytesPerSecond", "backend", "ignore.gitignore", "ignore.pteroignore",
+        "recovery.keepAfterRecovery", "recovery.keepAfterRollback");
 
     private static int bounded(Properties settings, String key, int fallback, int min, int max) {
         int value = Integer.parseInt(settings.getProperty(key, Integer.toString(fallback)));
@@ -127,10 +130,19 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
             return new ServerConfig(read, positiveBytes(settings, "query.manifestBytes"),
                 interval, Boolean.parseBoolean(enabled), preparation, mainThreadBudget, retries, retryDelay,
                 captureRetries, consistency, fileClone.equals("auto"), readRate, backend,
-                Boolean.parseBoolean(gitignore), Boolean.parseBoolean(pteroignore));
+                Boolean.parseBoolean(gitignore), Boolean.parseBoolean(pteroignore),
+                flag(settings, "recovery.keepAfterRecovery"), flag(settings, "recovery.keepAfterRollback"));
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Invalid backup configuration", invalid);
         }
+    }
+
+    private static boolean flag(Properties settings, String key) {
+        return switch (settings.getProperty(key)) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException(key + " must be true or false");
+        };
     }
 
     private static long positive(Properties settings, String key) {

@@ -663,6 +663,117 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
         }
     }
 
+    @Override
+    public List<UUID> oldestFullBackups(int count, boolean retention, long metadataBudget) throws IOException {
+        if (count < 0) throw new IllegalArgumentException("negative backup count");
+        acquire();
+        try {
+            var full = new ArrayList<Snapshot>();
+            try (var folders = Files.newDirectoryStream(snapshots)) {
+                for (var folder : folders) {
+                    UUID id = snapshotDirectoryId(folder);
+                    var record = readCommit(ordinaryDirectory(folder), id);
+                    if (record.format() == Manifest.FORMAT)
+                        full.add(readMetadata(folder, id, record, metadataBudget, () -> {}));
+                }
+            }
+            full.sort(java.util.Comparator.comparing(Snapshot::createdAt).thenComparing(Snapshot::id));
+            int amount = retention ? Math.max(0, full.size() - count) : Math.min(count, full.size());
+            return full.subList(0, amount).stream().map(Snapshot::id).toList();
+        } finally {
+            release();
+        }
+    }
+
+    @Override
+    public List<UUID> previewSnapshotFamilies(List<UUID> roots, RemovalGuard guard) throws IOException {
+        if (roots.isEmpty()) return List.of();
+        acquire();
+        try {
+            return snapshotRemovalOrder(roots, true, guard, () -> {}).stream().map(Point::id).toList();
+        } finally {
+            release();
+        }
+    }
+
+    private List<Point> snapshotRemovalOrder(List<UUID> roots, boolean fullOnly, RemovalGuard guard,
+                                             CommitGate checkpoint) throws IOException {
+        var all = new java.util.HashMap<UUID, Point>();
+        var children = new java.util.HashMap<UUID, List<UUID>>();
+        try (var folders = Files.newDirectoryStream(snapshots)) {
+            for (var folder : folders) {
+                checkpoint.enter();
+                var id = snapshotDirectoryId(folder);
+                var record = readCommit(ordinaryDirectory(folder), id);
+                if (all.put(id, new Point(id, folder, record)) != null)
+                    throw new IOException("Duplicate snapshot " + id);
+                if (record.link() != null) {
+                    checkedChain(id, checkpoint);
+                    ZstdOverlay.checkSidecars(folder, record.link().inherited(), record.link().removed(), checkpoint);
+                    children.computeIfAbsent(record.link().baseline(), key -> new ArrayList<>()).add(id);
+                }
+            }
+        }
+        var removal = new java.util.LinkedHashSet<UUID>();
+        var queue = new ArrayList<UUID>();
+        for (var id : roots) {
+            var point = all.get(id);
+            if (point == null || (fullOnly && point.commit().format() != Manifest.FORMAT))
+                throw new IOException("Cleanup snapshot is missing or no longer a full backup: " + id);
+            if (point.commit().format() != Manifest.FORMAT && children.containsKey(id))
+                throw new io.github.zct_studio.barusikozako.backend.SnapshotInUseException("snapshot is a live backup baseline");
+            queue.add(id);
+        }
+        for (int i = 0; i < queue.size(); i++) {
+            var id = queue.get(i);
+            if (removal.add(id)) queue.addAll(children.getOrDefault(id, List.of()));
+        }
+        var order = new ArrayList<>(removal);
+        java.util.Collections.reverse(order);
+        var points = new ArrayList<Point>(order.size());
+        for (var id : order) {
+            checkpoint.enter();
+            guard.check(id);
+            checkArtifacts(all.get(id).folder());
+            if (!Files.notExists(root.resolve(DELETED_PREFIX + id), LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("snapshot removal is pending");
+            points.add(all.get(id));
+        }
+        return points;
+    }
+
+    @Override
+    public int deleteSnapshotFamilies(List<UUID> roots, boolean fullOnly, RemovalGuard guard,
+                                      CommitGate checkpoint, CommitGate gate) throws IOException {
+        if (roots.isEmpty()) return 0;
+        acquire();
+        try {
+            var order = snapshotRemovalOrder(roots, fullOnly, guard, checkpoint);
+            directoryPersistence.force(root);
+            gate.enter();
+            int moved = 0;
+            try {
+                for (var point : order) {
+                    Files.move(point.folder(), root.resolve(DELETED_PREFIX + point.id()), StandardCopyOption.ATOMIC_MOVE);
+                    moved++;
+                    forceRemoval();
+                }
+            } catch (IOException failure) {
+                if (moved != 0) throw new DeletionUncertain(failure);
+                throw failure;
+            }
+            try {
+                recoverDeleted(checkpoint);
+            } catch (IOException failure) {
+                System.getLogger(ZstdRepository.class.getName()).log(System.Logger.Level.WARNING,
+                    "Snapshot removals committed but file cleanup needs a retry", failure);
+            }
+            return order.size();
+        } finally {
+            release();
+        }
+    }
+
     /** 在回收任何对象之前成功标记每个提交的块索引 */
     public long collectUnreferencedBlocks(int maximumReferences, long maximumIndexBytes, CommitGate checkpoint)
         throws IOException {

@@ -82,6 +82,11 @@ public final class WorldStartupGate implements RestoreWindow {
     record RestoreNotice(Optional<Instant> snapshotTime,
                          io.github.zct_studio.barusikozako.runtime.BackupEvent.Operation operation) {
         RestoreNotice(Optional<Instant> snapshotTime) { this(snapshotTime, null); }
+
+        boolean recovery() {
+            return operation != null && operation.kind()
+                == io.github.zct_studio.barusikozako.runtime.BackupEvent.Kind.OFFLINE_RECOVERY;
+        }
     }
 
     static synchronized RestoreNotice takeRestoreNotice(Path world) {
@@ -141,15 +146,18 @@ public final class WorldStartupGate implements RestoreWindow {
                         Optional.of(new io.github.zct_studio.barusikozako.runtime.BackupLifecycleHook.RecoveryRef(
                             point.path().getParent().getFileName().toString(), point.path().getFileName().toString())));
                     LifecycleHooks.beforeStartupRestore(api.lifecycleAllowlist(), hookContext);
+                    var config = ServerConfig.load(false);
+                    var sourceTime = point.createdAt();
                     var result = engine.restoreRecovery(point.original(), point.id(), request.operation,
-                        ServerConfig.load(false).readLimits(), this, WorldStartupGate::checkWorldStage);
+                        config.readLimits(), this, WorldStartupGate::checkWorldStage);
                     if (result.status() != RestoreResult.Status.RESTORED)
                         throw new IOException("Recovery was previously rolled back: " + request.operation);
+                    if (!config.keepAfterRecovery()) discardPreviousWorld(result);
                     clearRecoveryRequest(target, point);
                     var outcome = new io.github.zct_studio.barusikozako.runtime.TaskResult.RecoveryRestored(
                             point.path().getParent().getFileName().toString(),
                             point.path().getFileName().toString(), FabricOperations.SOURCE_ID);
-                    notice = new RestoreNotice(Optional.empty(), startupEvent(
+                    notice = new RestoreNotice(Optional.of(sourceTime), startupEvent(
                         io.github.zct_studio.barusikozako.runtime.BackupEvent.Kind.OFFLINE_RECOVERY, outcome));
                     LifecycleHooks.after(api.lifecycleAllowlist(), hookContext, outcome);
                 } else if (request != null) {
@@ -186,6 +194,7 @@ public final class WorldStartupGate implements RestoreWindow {
                             notice = new RestoreNotice(snapshotTime, startupEvent(
                                 io.github.zct_studio.barusikozako.runtime.BackupEvent.Kind.OFFLINE_ROLLBACK, outcome));
                         }
+                        if (!config.keepAfterRollback()) discardPreviousWorld(result);
                         if (request.backend != null) {
                             Files.delete(queuedRequest(target));
                             ServerRepository.forceDirectory(target.getParent());
@@ -200,6 +209,16 @@ public final class WorldStartupGate implements RestoreWindow {
             }
         }
         if (notice != null) pendingNotices.put(target, notice);
+    }
+
+    private void discardPreviousWorld(RestoreResult result) {
+        var previous = result.previousWorld().orElse(null);
+        if (previous == null) return;
+        try {
+            RecoveryPoints.clean(target, previous.getParent().getFileName().toString(), false);
+        } catch (IOException | RuntimeException failure) {
+            LOG.log(System.Logger.Level.WARNING, "Restore succeeded but the previous world could not be cleaned", failure);
+        }
     }
 
     private static io.github.zct_studio.barusikozako.runtime.BackupEvent.Operation startupEvent(

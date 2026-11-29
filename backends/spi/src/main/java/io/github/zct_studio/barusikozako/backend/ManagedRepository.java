@@ -16,6 +16,27 @@ public interface ManagedRepository extends Repository {
     boolean isCommitted(UUID snapshotId, UUID operationId) throws IOException;
     void deleteIndependentSnapshot(UUID id, CommitGate checkpoint, CommitGate gate) throws IOException;
 
+    @FunctionalInterface
+    interface RemovalGuard {
+        void check(UUID id) throws IOException;
+    }
+
+    default List<UUID> oldestFullBackups(int count, boolean retention, long metadataBudget) throws IOException {
+        throw new IOException("Backup retention unsupported");
+    }
+
+    default List<UUID> previewSnapshotFamilies(List<UUID> roots, RemovalGuard guard) throws IOException {
+        throw new IOException("Backup family cleanup preview unsupported");
+    }
+
+    default int deleteSnapshotFamilies(List<UUID> roots, boolean fullOnly, RemovalGuard guard,
+                                       CommitGate checkpoint, CommitGate gate) throws IOException {
+        if (fullOnly || roots.size() != 1) throw new IOException("Backup family cleanup unsupported");
+        guard.check(roots.get(0));
+        deleteIndependentSnapshot(roots.get(0), checkpoint, gate);
+        return 1;
+    }
+
     /** 已提交快照当前的本地目录，未找到或后端没有本地目录时返回空值 */
     default Optional<Path> snapshotDirectory(UUID id, long metadataBudget) throws IOException {
         return Optional.empty();

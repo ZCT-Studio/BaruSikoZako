@@ -19,6 +19,10 @@ public interface BackendProvider {
     record Command(String keyword, String operation, boolean needsBaseline) {}
 
     interface Settings {
+        default int maxFullBackups() { return 0; }
+
+        default java.util.Optional<UUID> configuredBaseline() { return java.util.Optional.empty(); }
+
         default long maintenanceIntervalSeconds() { return 0; }
 
         default boolean supports(String operation) { return operation.equals("FULL") || operation.equals("CONFIGURED"); }

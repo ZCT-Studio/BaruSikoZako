@@ -69,6 +69,9 @@ public final class BaruSikoZakoServer {
     }
     private static final class WorldWorkers {
         final WorldStartupGate.RestoreNotice restoreNotice;
+        final java.util.concurrent.atomic.AtomicBoolean cleanCommandPending = new java.util.concurrent.atomic.AtomicBoolean();
+        final Map<CommandActor, CleanPlan> cleanPlans = new java.util.HashMap<>();
+        volatile FabricOperations operations;
         final Set<UUID> restoreNoticeRecipients;
         /** 服务器事件分发：在独立线程回调集成，不占用游戏主线程 */
         final ServerEventBus events = new ServerEventBus("BaruSikoZako server events");
@@ -105,6 +108,14 @@ public final class BaruSikoZakoServer {
             maintenance.shutdownNow();
         }
     }
+    private record CommandActor(String name, Optional<UUID> player) {
+        static CommandActor of(CommandSourceStack source) {
+            return new CommandActor(source.getTextName(), operator(source).flatMap(BackupService.BackupOperator::id));
+        }
+    }
+
+    private record CleanPlan(UUID token, FabricOperations.CleanSelection selection, Instant expiresAt) {}
+
     private volatile WorldWorkers workers;
     private volatile BackupService operator;
     private volatile BackupProgressDisplay progressDisplay;
@@ -131,15 +142,110 @@ public final class BaruSikoZakoServer {
                 ? List.of(provider.keyword(), "zakobak_zstd", "zakobackup_zstd")
                 : List.of(provider.keyword());
             for (var name : names) {
-                dispatcher.register(Commands.literal(name)
+                var backend = Commands.literal(name)
                     .requires(GameCommandAccess::canManageBackupsConfigs)
-                    .then(configCommand(provider.keyword(), provider.defaults(), provider::configure)));
+                    .then(configCommand(provider.keyword(), provider.defaults(), provider::configure));
+                if (provider.keyword().equals(BackendRegistry.ZSTD)) {
+                    backend.then(Commands.literal("help").executes(observeCommand(context -> cleanHelp(context.getSource()))))
+                        .then(Commands.literal("clean")
+                            .then(Commands.argument("count", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1))
+                                .executes(observeCommand(context -> planClean(context.getSource(),
+                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(context, "count")))))
+                            .then(Commands.argument("confirmation", StringArgumentType.word())
+                                .executes(observeCommand(context -> confirmClean(context.getSource(),
+                                    StringArgumentType.getString(context, "confirmation"))))));
+                }
+                dispatcher.register(backend);
             }
         }
         var selected = configuredBackend();
         for (String name : List.of("barusikozako", "zakobak", "zakobackup")) {
             dispatcher.register(root(name, selected));
         }
+    }
+
+    private static int cleanHelp(CommandSourceStack source) {
+        Chat.lines(source, Chat.Tone.INFO, "ZakoBak Zstd", List.of(
+            Translations.text(source, "help.zstd_config"), Translations.text(source, "help.zstd_clean"),
+            Translations.text(source, "help.zstd_confirmation")));
+        return 1;
+    }
+
+    private int planClean(CommandSourceStack source, int count) {
+        var session = workers;
+        var actor = CommandActor.of(source);
+        if (session == null || session.operations == null || !BackendRegistry.ZSTD.equals(activeBackend))
+            return cleanUnavailable(source);
+        return runCleanCommand(source, session, () -> {
+            var selection = session.operations.planClean(count);
+            if (selection.full().isEmpty()) {
+                session.cleanPlans.remove(actor);
+                Chat.line(source, Chat.Tone.INFO, Translations.text(source, "clean.empty"));
+                return;
+            }
+            var now = Instant.now();
+            session.cleanPlans.values().removeIf(plan -> !plan.expiresAt().isAfter(now));
+            if (!session.cleanPlans.containsKey(actor) && session.cleanPlans.size() >= 64) {
+                cleanUnavailable(source);
+                return;
+            }
+            var token = UUID.randomUUID();
+            session.cleanPlans.put(actor, new CleanPlan(token, selection, now.plusSeconds(300)));
+            Chat.line(source, Chat.Tone.WARNING, Chat.text(Translations.format(source, "clean.preview", selection.full().size(), selection.dependants())),
+                Chat.copy(token.toString(), token.toString()));
+        });
+    }
+
+    private int confirmClean(CommandSourceStack source, String confirmation) {
+        var session = workers;
+        var running = host;
+        var actor = CommandActor.of(source);
+        if (running == null || session == null || session.operations == null || !BackendRegistry.ZSTD.equals(activeBackend))
+            return cleanUnavailable(source);
+        return runCleanCommand(source, session, () -> {
+            var plan = session.cleanPlans.get(actor);
+            if (plan == null || !plan.expiresAt().isAfter(Instant.now())
+                || !(confirmation.equals("y-" + plan.token()) || confirmation.equals("n-" + plan.token()))) {
+                Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "clean.invalid"));
+                return;
+            }
+            if (confirmation.startsWith("n-")) {
+                session.cleanPlans.remove(actor);
+                Chat.line(source, Chat.Tone.INFO, Translations.text(source, "clean.cancelled"));
+                return;
+            }
+            if (!running.maintainIfIdle(allowed -> {
+                session.cleanPlans.remove(actor);
+                int removed = session.operations.clean(plan.selection(), allowed);
+                Chat.line(source, Chat.Tone.SUCCESS, Translations.format(source, "clean.complete", removed));
+            })) cleanUnavailable(source);
+        });
+    }
+
+    private int runCleanCommand(CommandSourceStack source, WorldWorkers session,
+                                io.github.zct_studio.barusikozako.backend.Repository.CommitGate action) {
+        if (!session.cleanCommandPending.compareAndSet(false, true)) return cleanUnavailable(source);
+        try {
+            session.maintenance.execute(() -> {
+                try {
+                    if (workers == session) action.enter();
+                } catch (IOException | RuntimeException failure) {
+                    LOG.log(System.Logger.Level.WARNING, "Zstd cleanup command failed", failure);
+                    Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "clean.failed"));
+                } finally {
+                    session.cleanCommandPending.set(false);
+                }
+            });
+            return 1;
+        } catch (java.util.concurrent.RejectedExecutionException unavailable) {
+            session.cleanCommandPending.set(false);
+            return cleanUnavailable(source);
+        }
+    }
+
+    private static int cleanUnavailable(CommandSourceStack source) {
+        Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "clean.unavailable"));
+        return 0;
     }
 
     private com.mojang.brigadier.Command<CommandSourceStack> observeCommand(
@@ -251,10 +357,14 @@ public final class BaruSikoZakoServer {
             Translations.text(source, "help.delete"),
             Translations.text(source, "help.rollback"),
             Translations.text(source, "help.cancel"),
+            Translations.text(source, "help.cancel_restore"),
+            Translations.text(source, "help.recovery"),
+            Translations.text(source, "help.recovery_clean"),
             Translations.text(source, "help.task"),
             Translations.text(source, "help.config"),
             Translations.text(source, "help.help"),
             Translations.text(source, "help.backend"),
+            Translations.text(source, "help.zstd_clean"),
             Translations.text(source, "help.footer")));
         return 1;
     }
@@ -746,7 +856,8 @@ public final class BaruSikoZakoServer {
                 : Chat.row(Translations.text(source, "label.time"),
                     Translations.text(source, "notice.snapshot_time_unavailable"));
             Chat.send(source, Chat.Tone.SUCCESS,
-                Translations.format(source, "notice.world_restored", server.getWorldData().getLevelName()),
+                Translations.format(source, session.restoreNotice.recovery() ? "notice.world_recovered" : "notice.world_restored",
+                    server.getWorldData().getLevelName()),
                 List.of(timeRow));
         }
     }
@@ -908,6 +1019,7 @@ public final class BaruSikoZakoServer {
                 var operations = new FabricOperations(config, api, world, capture, backend,
                     server.isDedicatedServer() || WorldStartupGate.canRestoreClientWorld(world),
                     () -> server);
+                session.operations = operations;
                 activeBackend = config.backendKeyword();
                 backupIntervalSeconds = config.backupIntervalSeconds();
                 repositoryPath = operations.repositoryPath();

@@ -3,7 +3,7 @@
 
 package io.github.zct_studio.barusikozako.neoforge.backend;
 
-import io.github.zct_studio.barusikozako.NativeEntrypoints;
+import io.github.zct_studio.barusikozako.backend.NativeBackendRegistrations;
 import io.github.zct_studio.barusikozako.platform.PlatformVersions;
 import io.github.zct_studio.barusikozako.zstd.ZstdProvider;
 import net.neoforged.fml.common.Mod;
@@ -11,6 +11,6 @@ import net.neoforged.fml.common.Mod;
 @Mod(value = "barusikozako_backendzstd")
 public final class ZstdMod {
     public ZstdMod() {
-        NativeEntrypoints.registerBackend(new ZstdProvider(), PlatformVersions.ZSTD_VERSION);
+        NativeBackendRegistrations.register(new ZstdProvider(), PlatformVersions.ZSTD_VERSION);
     }
 }

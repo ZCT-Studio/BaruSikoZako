@@ -137,13 +137,13 @@ public final class BackupApiHost implements AutoCloseable {
 
         /** 平台内部命令的通知入口，回调只能投递消息，不可阻塞 */
         public BackupService.Submission submit(BackupRequest request, Consumer<List<String>> ignoreNotice) {
-            return service.submit(request, ignoreNotice);
+            return service.submit(request, ignoreNotice, Optional.empty(), true);
         }
 
         /** 平台内部命令入口，附带操作人以便任务列表展示 */
         public BackupService.Submission submit(BackupRequest request, Consumer<List<String>> ignoreNotice,
                                                Optional<BackupService.BackupOperator> operator) {
-            return service.submit(request, ignoreNotice, operator);
+            return service.submit(request, ignoreNotice, operator, true);
         }
 
         @Override
@@ -193,20 +193,16 @@ public final class BackupApiHost implements AutoCloseable {
 
         @Override
         public Submission submit(BackupRequest request) {
-            return submit(request, ignored -> {}, Optional.empty());
+            return submit(request, ignored -> {}, Optional.empty(), false);
         }
 
         @Override
         public Submission submit(BackupRequest request, Optional<BackupService.BackupOperator> operator) {
-            return submit(request, ignored -> {}, operator);
-        }
-
-        private Submission submit(BackupRequest request, Consumer<List<String>> ignoreNotice) {
-            return submit(request, ignoreNotice, Optional.empty());
+            return submit(request, ignored -> {}, operator, false);
         }
 
         private Submission submit(BackupRequest request, Consumer<List<String>> ignoreNotice,
-                                  Optional<BackupService.BackupOperator> operator) {
+                                  Optional<BackupService.BackupOperator> operator, boolean platformCommand) {
             Objects.requireNonNull(request);
             if (closed) return new Submission.Rejected(Rejection.UNAVAILABLE);
             if (!access.maySubmit(request)) return new Submission.Rejected(Rejection.NOT_AUTHORIZED);
@@ -219,6 +215,7 @@ public final class BackupApiHost implements AutoCloseable {
                 @Override public void progress(long bytes, OptionalLong total) { control.progress(bytes, total); }
                 @Override public boolean mayContinue() { return control.mayContinue(); }
                 @Override public boolean beginCommit() { return control.beginCommit(); }
+                @Override public boolean allowDependentDeletion() { return platformCommand; }
                 @Override public void ignoreRules(List<String> rules) {
                     try {
                         ignoreNotice.accept(rules);
@@ -567,6 +564,7 @@ public final class BackupApiHost implements AutoCloseable {
         void progress(long bytes, OptionalLong total);
         boolean mayContinue();
         boolean beginCommit();
+        default boolean allowDependentDeletion() { return false; }
         default void ignoreRules(List<String> rules) {}
     }
 

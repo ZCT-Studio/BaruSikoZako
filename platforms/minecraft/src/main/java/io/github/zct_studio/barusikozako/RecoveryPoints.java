@@ -21,6 +21,12 @@ final class RecoveryPoints {
     private static final LinkOption NOFOLLOW = LinkOption.NOFOLLOW_LINKS;
 
     record Point(Path path, UUID id, boolean currentWorld) {
+        java.time.Instant createdAt() {
+            var name = path.getFileName().toString();
+            var timestamp = name.substring(0, name.lastIndexOf(name.contains("-rollback-") ? "-rollback-" : "-recovery-"));
+            return java.time.Instant.parse(timestamp.substring(0, 11) + timestamp.substring(11).replace('-', ':'));
+        }
+
         Path pin() { return path.resolve("queued"); }
         Path original() { return path.resolve("original"); }
     }

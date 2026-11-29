@@ -7,6 +7,78 @@
 
 apply plugin: 'io.github.pacifistmc.forgix'
 
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import java.util.zip.ZipEntry
+
+Map readArchive(InputStream input) {
+    def entries = [:]
+    new ZipInputStream(input).withCloseable { zip ->
+        for (def item = zip.nextEntry; item != null; item = zip.nextEntry) {
+            if (!item.directory) entries[item.name] = zip.readAllBytes()
+        }
+    }
+    return entries
+}
+
+byte[] writeArchive(Map entries) {
+    def output = new ByteArrayOutputStream()
+    new ZipOutputStream(output).withCloseable { zip ->
+        entries.each { name, bytes ->
+            def item = new ZipEntry(name)
+            item.time = 0L
+            zip.putNextEntry(item)
+            zip.write(bytes)
+            zip.closeEntry()
+        }
+    }
+    return output.toByteArray()
+}
+
+Map descriptor(Map entries, String name) {
+    return new JsonSlurper().parseText(new String(entries[name], 'UTF-8'))
+}
+
+byte[] jsonBytes(Map data) {
+    return JsonOutput.toJson(data).getBytes('UTF-8')
+}
+
+byte[] shareBackend(File input) {
+    def outer = readArchive(input.newInputStream())
+    def fabric = descriptor(outer, 'fabric.mod.json')
+    def fml = descriptor(outer, 'META-INF/jarjar/metadata.json')
+    def fabricBackend = fabric.jars.find { it.file.contains('/barusikozako_backendzstd-') }
+    def fmlBackend = fml.jars.find { it.identifier.artifact == 'barusikozako_backendzstd' }
+    if (fabricBackend == null || fmlBackend == null) {
+        throw new GradleException('Missing Zstd backend metadata for the combined mod')
+    }
+
+    // 保留 FML 后端的入口与已重定位依赖，Fabric 通过同一路径加载后端
+    def fabricEntries = readArchive(new ByteArrayInputStream(outer.remove(fabricBackend.file)))
+    def shared = readArchive(new ByteArrayInputStream(outer[fmlBackend.path]))
+    def backendMetadata = descriptor(fabricEntries, 'fabric.mod.json')
+    def fmlLibraries = descriptor(shared, 'META-INF/jarjar/metadata.json')
+    backendMetadata.jars = fmlLibraries.jars.collect { library ->
+        def filename = library.path.tokenize('/').last()
+        def fabricLibrary = backendMetadata.jars.find { it.file.tokenize('/').last() == filename }
+        if (fabricLibrary == null) throw new GradleException("Missing Fabric metadata for ${filename}")
+        def plain = readArchive(new ByteArrayInputStream(shared[library.path]))
+        def wrapped = readArchive(new ByteArrayInputStream(fabricEntries[fabricLibrary.file]))
+        if (wrapped['fabric.mod.json'] == null) throw new GradleException("Missing Fabric descriptor for ${filename}")
+        // 保留 FML 库的清单，补上 Fabric 用于识别嵌套库的描述文件
+        plain['fabric.mod.json'] = wrapped['fabric.mod.json']
+        shared[library.path] = writeArchive(plain)
+        [file: library.path]
+    }
+    shared['fabric.mod.json'] = jsonBytes(backendMetadata)
+    outer[fmlBackend.path] = writeArchive(shared)
+    fabricBackend.file = fmlBackend.path
+    outer['fabric.mod.json'] = jsonBytes(fabric)
+    return writeArchive(outer)
+}
+
 def game = project.ext.forgixGame
 def loaders = project.ext.forgixLoaders
 def label = project.ext.forgixLabel ?: (loaders.contains('fabric') ? 'universal' : 'fml')
@@ -32,9 +104,21 @@ gradle.projectsEvaluated {
     def version = project(":app:${node}:${loaders[0]}").version
     def destination = project.layout.buildDirectory.dir('forgix')
     def product = "barusikozako-v${version}+${label}${game}.jar"
+    def merged = destination.map { it.file("barusikozako-${game}-${version}-merged.jar") }
+    def stagedInput = merged
+    if (jars.fabric != null && (jars.forge != null || jars.neoforge != null)) {
+        def shared = destination.map { it.file("barusikozako-${game}-${version}-shared-backend.jar") }
+        def deduplicate = project.tasks.register('shareUniversalBackend') {
+            dependsOn 'mergeJars'
+            inputs.file(merged)
+            outputs.file(shared)
+            doLast { shared.get().asFile.bytes = shareBackend(merged.get().asFile) }
+        }
+        stagedInput = deduplicate.map { shared.get() }
+    }
     // 合并产物按普通加载器的方式落到 build_product/mod
     def stage = project.tasks.register('stageUniversalMod', Copy) {
-        from(destination.map { it.file("barusikozako-${game}-${version}-merged.jar") })
+        from(stagedInput)
         into(project.rootProject.layout.projectDirectory.dir('build_product/mod'))
         rename { product }
     }

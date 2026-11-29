@@ -10,12 +10,10 @@ import java.util.function.Supplier;
 import java.util.function.BooleanSupplier;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
+import io.github.zct_studio.barusikozako.backend.NativeBackendRegistrations;
 
 /** 显式本机加载程序后端注册。本机集成可以提供加载程序拥有的绑定 */
 public final class NativeEntrypoints implements LoaderBridge.Binding {
-    private static final List<Registered> BACKENDS = new CopyOnWriteArrayList<>();
-    private record Registered(BackendProvider provider, String version) {}
     private final Path configDirectory;
     private final String productVersion;
     private final BooleanSupplier apiInstalled;
@@ -46,7 +44,7 @@ public final class NativeEntrypoints implements LoaderBridge.Binding {
 
     /** 注册后端并显式传入其版本；加载器通常使用自己的模组元数据版本 */
     public static void registerBackend(BackendProvider provider, String version) {
-        BACKENDS.add(new Registered(java.util.Objects.requireNonNull(provider), version));
+        NativeBackendRegistrations.register(provider, version);
     }
 
     public static AutoCloseable registerBackupExclusion(String scope, String source, String pattern) {
@@ -107,7 +105,7 @@ public final class NativeEntrypoints implements LoaderBridge.Binding {
 
     @Override public <T> List<LoaderBridge.Entry<T>> entries(String channel, Class<T> contract) {
         if (channel.equals("barusikozako:backend") && contract == BackendProvider.class)
-            return BACKENDS.stream().map(entry ->
+            return NativeBackendRegistrations.entries().stream().map(entry ->
                 new LoaderBridge.Entry<T>(entry.provider().keyword(),
                     () -> contract.cast(entry.provider()), entry.version())).toList();
         if (channel.equals("barusikozako:backup_api") && contract == BackupIntegration.class)

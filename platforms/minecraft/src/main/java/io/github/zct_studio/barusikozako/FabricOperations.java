@@ -411,11 +411,18 @@ final class FabricOperations implements BackupApiHost.Operations {
 
     private TaskResult delete(BackupRequest.Delete request, BackupApiHost.TaskControl control) {
         try (var zstd = open()) {
-            zstd.deleteIndependentSnapshot(parseId(request.snapshot().snapshotId()), () -> {
+            var id = parseId(request.snapshot().snapshotId());
+            io.github.zct_studio.barusikozako.backend.Repository.CommitGate checkpoint = () -> {
                 if (!control.mayContinue()) throw new InterruptedIOException("Snapshot deletion cancelled");
-            }, () -> {
+            };
+            io.github.zct_studio.barusikozako.backend.Repository.CommitGate commit = () -> {
                 if (!control.beginCommit()) throw new InterruptedIOException("Snapshot deletion not authorized");
-            });
+            };
+            if (control.allowDependentDeletion()) {
+                zstd.deleteSnapshotFamilies(java.util.List.of(id), false, this::checkRemovable, checkpoint, commit);
+            } else {
+                zstd.deleteIndependentSnapshot(id, checkpoint, commit);
+            }
             return new TaskResult.Deleted(request.snapshot());
         } catch (io.github.zct_studio.barusikozako.backend.SnapshotInUseException inUse) {
             LOG.warn("Snapshot deletion rejected: it is a live backup baseline");
@@ -441,6 +448,7 @@ final class FabricOperations implements BackupApiHost.Operations {
                 }, config.backupReadBytesPerSecond()), () -> {
                     if (!control.beginCommit()) throw new InterruptedIOException("Snapshot rebuild not authorized");
                 });
+            enforceRetention(saved.id());
             return new TaskResult.BackupCommitted(new SnapshotRef(REPOSITORY_ID, saved.id().toString()));
         } catch (ManagedRepository.CommitUncertain uncertain) {
             LOG.warn("Snapshot rebuild outcome could not be confirmed", uncertain);
@@ -523,6 +531,7 @@ final class FabricOperations implements BackupApiHost.Operations {
                     LOG.warn("Backup committed but statistics could not be stored", failure);
                 }
             }
+            enforceRetention(snapshot.id());
             var committed = new TaskResult.BackupCommitted(new SnapshotRef(REPOSITORY_ID, snapshot.id().toString()),
                 OptionalLong.of(bytes.get()), archiveBytes,
                 Optional.of(java.time.Duration.ofNanos(System.nanoTime() - started)), relaxedFiles);
@@ -553,6 +562,56 @@ final class FabricOperations implements BackupApiHost.Operations {
 
     private ManagedRepository open() throws IOException {
         return backend.open(ServerRepository.checkPath(repository, world), ServerRepository::forceDirectory, "FULL", null);
+    }
+
+    private void checkRemovable(UUID id) throws IOException {
+        if (backend.configuredBaseline().filter(id::equals).isPresent()
+            || WorldStartupGate.hasQueuedRestore(world, config.backendKeyword(), id))
+            throw new io.github.zct_studio.barusikozako.backend.SnapshotInUseException(
+                "Snapshot is a configured or queued rollback baseline: " + id);
+    }
+
+    private void enforceRetention(UUID committed) {
+        int limit = backend.maxFullBackups();
+        if (limit == 0) return;
+        try (var repository = open()) {
+            var roots = repository.oldestFullBackups(limit, true, config.manifestBudget());
+            repository.deleteSnapshotFamilies(roots, true, id -> {
+                if (committed.equals(id)) throw new IOException("Retention would remove the newly committed snapshot");
+                checkRemovable(id);
+            }, () -> {}, () -> {});
+        } catch (IOException | RuntimeException failure) {
+            LOG.warn("Backup committed but retention cleanup could not finish", failure);
+        }
+    }
+
+    record CleanSelection(java.util.List<UUID> full, java.util.Set<UUID> snapshots) {
+        int dependants() { return snapshots.size() - full.size(); }
+    }
+
+    CleanSelection planClean(int count) throws IOException {
+        if (Files.notExists(repository, LinkOption.NOFOLLOW_LINKS))
+            return new CleanSelection(java.util.List.of(), java.util.Set.of());
+        try (var repo = open()) {
+            var full = repo.oldestFullBackups(count, false, config.manifestBudget());
+            return new CleanSelection(full, java.util.Set.copyOf(repo.previewSnapshotFamilies(full, this::checkRemovable)));
+        }
+    }
+
+    int clean(CleanSelection selection, java.util.function.BooleanSupplier allowed) throws IOException {
+        var candidates = new java.util.HashSet<UUID>();
+        try (var repo = open()) {
+            return repo.deleteSnapshotFamilies(selection.full(), true, id -> {
+                checkRemovable(id);
+                candidates.add(id);
+            }, () -> {
+                if (!allowed.getAsBoolean()) throw new InterruptedIOException("Cleanup yielded before deletion");
+            }, () -> {
+                if (!allowed.getAsBoolean()) throw new InterruptedIOException("Cleanup yielded before deletion");
+                if (!candidates.equals(selection.snapshots()))
+                    throw new IOException("Cleanup selection changed. Request a new preview");
+            });
+        }
     }
 
     void collect(java.util.function.BooleanSupplier mayContinue) throws IOException {
