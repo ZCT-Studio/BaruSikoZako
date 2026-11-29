@@ -4,9 +4,14 @@
 package io.github.zct_studio.barusikozako;
 
 import io.github.zct_studio.barusikozako.api.BackupIntegration;
+import io.github.zct_studio.barusikozako.api.BackupEvent;
+import io.github.zct_studio.barusikozako.runtime.host.BackupApiHost;
+import io.github.zct_studio.barusikozako.runtime.host.BackupObservations;
 import io.github.zct_studio.barusikozako.api.BackupLifecycleHook;
 import io.github.zct_studio.barusikozako.api.BackupRequest;
 import io.github.zct_studio.barusikozako.api.BackupService;
+import io.github.zct_studio.barusikozako.api.GameContext;
+import io.github.zct_studio.barusikozako.api.ServerEventListener;
 import io.github.zct_studio.barusikozako.api.SnapshotRef;
 import io.github.zct_studio.barusikozako.api.TaskEvent;
 import io.github.zct_studio.barusikozako.api.TaskId;
@@ -31,22 +36,100 @@ public final class PublicApi {
     }
 
     public static io.github.zct_studio.barusikozako.runtime.BackupIntegration integration(BackupIntegration callback) {
-        return service -> callback.onBackupService(new Service(service));
+        return new io.github.zct_studio.barusikozako.runtime.BackupIntegration() {
+            private Service exposed;
+
+            @Override public void onBackupService(io.github.zct_studio.barusikozako.runtime.BackupService service) {
+                exposed = new Service(service);
+                callback.onBackupService(exposed);
+            }
+
+            @Override public void onGameContext(io.github.zct_studio.barusikozako.runtime.GameContext context) {
+                callback.onGameContext(new Context(context, exposed));
+            }
+        };
+    }
+
+    /**
+     * 把内部状态视图适配成公共 API 视图。
+     *
+     * <p>监听器双向适配：扩展注册的 {@link ServerEventListener} 被包装成内部类型再交给宿主，
+     * 解除订阅的句柄原样返回，关闭路径与宿主实现保持一致。
+     */
+    private static final class Context implements GameContext {
+        private final io.github.zct_studio.barusikozako.runtime.GameContext runtime;
+
+        private final Service service;
+
+        private Context(io.github.zct_studio.barusikozako.runtime.GameContext runtime, Service service) {
+            this.service = service;
+            this.runtime = runtime;
+        }
+
+        @Override public int getOnlinePlayerCount() {
+            service.observe("getOnlinePlayerCount");
+            return runtime.getOnlinePlayerCount();
+        }
+
+        @Override public boolean isDedicatedServer() {
+            service.observe("isDedicatedServer");
+            return runtime.isDedicatedServer();
+        }
+
+        @Override public boolean isWorldLoaded() {
+            service.observe("isWorldLoaded");
+            return runtime.isWorldLoaded();
+        }
+
+        @Override public void sendMessageToAdmins(String message) {
+            service.observe("sendMessageToAdmins");
+            runtime.sendMessageToAdmins(message);
+        }
+
+        @Override public void sendMessageToPlayers(String message) {
+            service.observe("sendMessageToPlayers");
+            runtime.sendMessageToPlayers(message);
+        }
+
+        @Override public AutoCloseable subscribeServerEvents(ServerEventListener listener) {
+            java.util.Objects.requireNonNull(listener, "listener");
+            return runtime.subscribeServerEvents(new io.github.zct_studio.barusikozako.runtime.ServerEventListener() {
+                @Override public void onServerStarted() { BackupObservations.callback(listener::onServerStarted); }
+                @Override public void onServerEmpty() { BackupObservations.callback(listener::onServerEmpty); }
+                @Override public void onServerOccupied() { BackupObservations.callback(listener::onServerOccupied); }
+            });
+        }
     }
 
     public static io.github.zct_studio.barusikozako.runtime.BackupLifecycleHook lifecycle(BackupLifecycleHook callback) {
         return new io.github.zct_studio.barusikozako.runtime.BackupLifecycleHook() {
             @Override public void before(Context context) {
-                callback.before(context(context));
+                var mapped = context(context);
+                if (mapped != null) BackupObservations.callback(() -> callback.before(mapped));
             }
 
             @Override public void after(Context context, io.github.zct_studio.barusikozako.runtime.TaskResult outcome) {
-                callback.after(context(context), result(outcome));
+                var mapped = context(context);
+                if (mapped != null) BackupObservations.callback(() -> callback.after(mapped, result(outcome)));
             }
 
             private BackupLifecycleHook.Context context(Context context) {
-                return new BackupLifecycleHook.Context(BackupLifecycleHook.Operation.valueOf(context.operation().name()),
-                    context.repositoryId(), context.snapshot().map(PublicApi::snapshot));
+                BackupLifecycleHook.Operation operation;
+                try {
+                    operation = BackupLifecycleHook.Operation.valueOf(context.operation().name());
+                } catch (IllegalArgumentException unavailable) {
+                    return null;
+                }
+                if (context.recovery().isEmpty())
+                    return new BackupLifecycleHook.Context(operation, context.repositoryId(),
+                        context.snapshot().map(PublicApi::snapshot));
+                return recoveryContext(context, operation);
+            }
+
+            private BackupLifecycleHook.Context recoveryContext(Context context, BackupLifecycleHook.Operation operation) {
+                return new BackupLifecycleHook.Context(operation, context.repositoryId(),
+                    context.snapshot().map(PublicApi::snapshot),
+                    context.recovery().map(ref -> new BackupLifecycleHook.RecoveryRef(ref.sourceWorld(), ref.recoveryName())));
             }
         };
     }
@@ -57,6 +140,7 @@ public final class PublicApi {
         }
 
         @Override public Submission submit(BackupRequest request, Optional<BackupService.BackupOperator> operator) {
+            observe("submit");
             var submission = runtime.submit(request(request), operator.map(PublicApi::operator));
             if (submission instanceof io.github.zct_studio.barusikozako.runtime.BackupService.Submission.Accepted accepted) {
                 return new Submission.Accepted(new TaskId(accepted.id().value()), accepted.completion().thenApply(PublicApi::result));
@@ -68,85 +152,121 @@ public final class PublicApi {
         }
 
         @Override public Cancellation cancel(TaskId id) {
+            observe("cancel");
             return Cancellation.valueOf(runtime.cancel(internalId(id)).name());
         }
 
         @Override public Optional<TaskState> task(TaskId id) {
+            observe("task");
             return runtime.task(internalId(id)).map(PublicApi::state);
         }
 
         @Override public CompletionStage<Page<TaskInfo>> tasks(PageRequest page) {
+            observe("tasks");
             return runtime.tasks(page(page)).thenApply(result -> new Page<>(result.items().stream()
                 .map(info -> new TaskInfo(info.submittedAt(), state(info.state()))).toList(), result.next()));
         }
 
         @Override public CompletionStage<Page<RepositoryInfo>> repositories(PageRequest page) {
+            observe("repositories");
             return runtime.repositories(page(page)).thenApply(result -> new Page<>(result.items().stream()
                 .map(info -> new RepositoryInfo(info.id(), info.displayName())).toList(), result.next()));
         }
 
         @Override public CompletionStage<Page<SnapshotInfo>> snapshots(String repositoryId, PageRequest page) {
+            observe("snapshots");
             return runtime.snapshots(repositoryId, page(page)).thenApply(result -> new Page<>(result.items().stream()
                 .map(PublicApi::snapshotInfo).toList(), result.next()));
         }
 
         @Override public CompletionStage<Optional<SnapshotInfo>> snapshot(SnapshotRef snapshot) {
+            observe("snapshot");
             return runtime.snapshot(internalSnapshot(snapshot))
                 .thenApply(found -> found.map(PublicApi::snapshotInfo));
         }
 
         @Override public CompletionStage<Optional<Path>> snapshotDirectory(SnapshotRef snapshot) {
+            observe("snapshotDirectory");
             return runtime.snapshotDirectory(internalSnapshot(snapshot));
         }
 
         @Override public CompletionStage<ServiceStatus> status() {
+            observe("status");
             return runtime.status().thenApply(PublicApi::status);
         }
 
         @Override public CompletionStage<VersionInfo> version() {
+            observe("version");
             return runtime.version().thenApply(info -> new VersionInfo(info.modVersion(), info.apiVersion(),
                 info.backends()));
         }
 
         @Override public void log(BackupService.LogLevel level, String message) {
+            observe("log");
             runtime.log(io.github.zct_studio.barusikozako.runtime.BackupService.LogLevel.valueOf(level.name()), message);
         }
 
         @Override public CompletionStage<Integer> sendMessage(BackupService.MessageTarget target, String message) {
+            observe("sendMessage");
             return runtime.sendMessage(
                 io.github.zct_studio.barusikozako.runtime.BackupService.MessageTarget.valueOf(target.name()), message);
         }
 
         @Override public CompletionStage<List<CapabilityState>> capabilities() {
+            observe("capabilities");
             return runtime.capabilities().thenApply(states -> states.stream()
                 .map(state -> new CapabilityState(BackupRequest.Kind.valueOf(state.operation().name()),
                     Availability.valueOf(state.availability().name()))).toList());
         }
 
         @Override public AutoCloseable registerWorldExclusion(String pattern) {
+            observe("registerWorldExclusion");
             return runtime.registerWorldExclusion(pattern);
         }
 
         @Override public CompletionStage<Map<String, String>> configuration() {
+            observe("configuration");
             return runtime.configuration();
         }
 
         @Override public CompletionStage<Void> updateConfiguration(String key, String value) {
+            observe("updateConfiguration");
             return runtime.updateConfiguration(key, value);
         }
 
         @Override public CompletionStage<Map<String, String>> backendConfiguration(String backend) {
+            observe("backendConfiguration");
             return runtime.backendConfiguration(backend);
         }
 
         @Override public CompletionStage<Void> updateBackendConfiguration(String backend, String key, String value) {
+            observe("updateBackendConfiguration");
             return runtime.updateBackendConfiguration(backend, key, value);
         }
 
         @Override public CompletionStage<TaskSubscription> subscribe(Optional<String> repositoryId, Consumer<TaskEvent> listener) {
             java.util.Objects.requireNonNull(listener);
-            return runtime.subscribe(repositoryId, event -> listener.accept(event(event))).thenApply(Subscription::new);
+            return runtime.subscribe(repositoryId, event -> BackupObservations.callback(() -> listener.accept(event(event)))).thenApply(Subscription::new);
         }
+
+        @Override public CompletionStage<Optional<String>> snapshotFolderName(SnapshotRef snapshot) {
+            observe("snapshotFolderName");
+            return runtime.snapshotDirectory(internalSnapshot(snapshot))
+                .thenApply(value -> value.map(Path::getFileName).map(Path::toString));
+        }
+
+        @Override public CompletionStage<List<ModInfo>> mods() {
+            observe("mods");
+            return runtime.mods().thenApply(items -> items.stream()
+                .map(item -> new ModInfo(item.id(), item.name(), item.version())).toList());
+        }
+
+        @Override public AutoCloseable subscribeEvents(Consumer<BackupEvent> listener) {
+            java.util.Objects.requireNonNull(listener, "listener");
+            return BackupApiHost.observeEvents(runtime, event -> listener.accept(observation(event)));
+        }
+
+        private void observe(String method) { BackupApiHost.observeCall(runtime, method); }
 
         private static io.github.zct_studio.barusikozako.runtime.BackupService.PageRequest page(PageRequest page) {
             return new io.github.zct_studio.barusikozako.runtime.BackupService.PageRequest(page.limit(), page.continuation());
@@ -249,6 +369,16 @@ public final class PublicApi {
         throw new IllegalArgumentException("Unknown event type: " + event);
     }
 
+    private static BackupEvent observation(io.github.zct_studio.barusikozako.runtime.BackupEvent event) {
+        if (event instanceof io.github.zct_studio.barusikozako.runtime.BackupEvent.Command command)
+            return new BackupEvent.Command(command.input(), command.executor(), command.playerId());
+        if (event instanceof io.github.zct_studio.barusikozako.runtime.BackupEvent.Operation operation)
+            return new BackupEvent.Operation(BackupEvent.Kind.valueOf(operation.kind().name()), operation.actor(),
+                operation.taskId().map(id -> new TaskId(id.value())), operation.result().map(PublicApi::result));
+        var call = (io.github.zct_studio.barusikozako.runtime.BackupEvent.ApiCall) event;
+        return new BackupEvent.ApiCall(call.integrationId(), call.method());
+    }
+
     private static TaskResult result(io.github.zct_studio.barusikozako.runtime.TaskResult result) {
         if (result instanceof io.github.zct_studio.barusikozako.runtime.TaskResult.BackupCommitted backup) {
             return new TaskResult.BackupCommitted(snapshot(backup.snapshot()), backup.logicalBytes(), backup.archiveBytes(),
@@ -263,6 +393,9 @@ public final class PublicApi {
         }
         if (result instanceof io.github.zct_studio.barusikozako.runtime.TaskResult.Restored restored) {
             return new TaskResult.Restored(snapshot(restored.snapshot()), restored.targetId());
+        }
+        if (result instanceof io.github.zct_studio.barusikozako.runtime.TaskResult.RecoveryRestored restored) {
+            return new TaskResult.RecoveryRestored(restored.sourceWorld(), restored.recoveryName(), restored.targetId());
         }
         if (result instanceof io.github.zct_studio.barusikozako.runtime.TaskResult.Deleted deleted) {
             return new TaskResult.Deleted(snapshot(deleted.snapshot()));

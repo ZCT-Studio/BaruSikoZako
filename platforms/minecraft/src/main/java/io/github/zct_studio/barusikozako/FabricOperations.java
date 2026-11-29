@@ -148,6 +148,26 @@ final class FabricOperations implements BackupApiHost.Operations {
         return java.util.List.copyOf(mods);
     }
 
+    /**
+     * 集成日志必须落到游戏日志里。
+     *
+     * <p>{@code Operations} 的默认实现用 {@link System.Logger}，在 Forge/NeoForge 下绑定 JUL，
+     * 只会进控制台而不会写入 {@code latest.log}；这里改走 Minecraft 自带的 SLF4J，确保
+     * 扩展的启动、诊断与会话状态都能被用户和日志分析工具看到。
+     */
+    @Override
+    public void log(String source, BackupService.LogLevel level, String message) {
+        var text = "[" + (source == null ? "integration" : source) + "] " + String.valueOf(message)
+            .replace('\n', ' ').replace('\r', ' ').replace('\t', ' ');
+        switch (level == null ? BackupService.LogLevel.INFO : level) {
+            case ERROR -> LOG.error(text);
+            case WARN -> LOG.warn(text);
+            case DEBUG -> LOG.debug(text);
+            case TRACE -> LOG.trace(text);
+            case INFO -> LOG.info(text);
+        }
+    }
+
     @Override
     public java.util.concurrent.CompletionStage<Integer> sendMessage(
             String source, BackupService.MessageTarget target, String message,

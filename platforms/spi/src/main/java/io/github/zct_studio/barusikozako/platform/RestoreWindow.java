@@ -24,6 +24,9 @@ public interface RestoreWindow extends AutoCloseable {
      */
     Path target();
 
+    /** 新事务归档目录。空值使用传统的同级目录 */
+    default Path recoveryDirectory() throws IOException { return null; }
+
     /** 离线访问或无法保证平台重启保护时失败 */
     void requireExclusiveAccess() throws IOException;
 

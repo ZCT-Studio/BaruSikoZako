@@ -17,8 +17,16 @@ val accessChecks = tasks.register<JavaExec>("accessChecks") {
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
 }
 
+val serverEventChecks = tasks.register<JavaExec>("serverEventChecks") {
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    description = "Verifies server event edges, subscription lifetime and failure isolation."
+    classpath = (accessFixture.runtimeClasspath - sourceSets.main.get().output) + files(tasks.jar)
+    mainClass.set("io.github.zct_studio.barusikozako.apihost.ServerEventChecks")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
+}
+
 tasks.named("check") {
-    dependsOn(accessChecks)
+    dependsOn(accessChecks, serverEventChecks)
 }
 
 tasks.jar { archiveBaseName.set("barusikozako_api_host") }

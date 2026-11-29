@@ -146,6 +146,15 @@ public interface BackupService {
      */
     CompletionStage<TaskSubscription> subscribe(Optional<String> repositoryId, Consumer<TaskEvent> listener);
 
+    /**
+     * 订阅命令、操作及 API 调用观察事件。回调在独立线程执行，关闭句柄可解除订阅
+     * 队列饱和会跳过观察事件。任务的权威结果由提交响应和任务订阅提供
+     * 回调内直接调用 API 不产生新的 API 调用事件
+     */
+    default AutoCloseable subscribeEvents(Consumer<BackupEvent> listener) {
+        throw new UnsupportedOperationException("Backup event observation unavailable");
+    }
+
     sealed interface Submission {
         record Accepted(TaskId id, CompletionStage<TaskResult> completion) implements Submission {
             public Accepted {

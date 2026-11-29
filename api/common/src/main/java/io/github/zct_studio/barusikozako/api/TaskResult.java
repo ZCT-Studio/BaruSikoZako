@@ -32,6 +32,8 @@ public sealed interface TaskResult {
 
     record RestoreQueued(SnapshotRef snapshot, String targetId) implements TaskResult {}
     record Restored(SnapshotRef snapshot, String targetId) implements TaskResult {}
+    /** 恢复点所属存档、恢复点目录名及目标世界标识 */
+    record RecoveryRestored(String sourceWorld, String recoveryName, String targetId) implements TaskResult {}
     record Deleted(SnapshotRef snapshot) implements TaskResult {}
     record Failed(Failure reason) implements TaskResult {}
     record Cancelled() implements TaskResult {}

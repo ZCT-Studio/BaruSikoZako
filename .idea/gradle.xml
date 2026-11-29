@@ -30,12 +30,11 @@
             <option value="$PROJECT_DIR$/api" />
             <option value="$PROJECT_DIR$/api/common" />
             <option value="$PROJECT_DIR$/api/host" />
-            <option value="$PROJECT_DIR$/api/mc26_3" />
-            <option value="$PROJECT_DIR$/api/mc26_3/fabric" />
+            <option value="$PROJECT_DIR$/api/mc1_20_1" />
+            <option value="$PROJECT_DIR$/api/mc1_20_1/forge" />
             <option value="$PROJECT_DIR$/app" />
-            <option value="$PROJECT_DIR$/app/mc26_3" />
-            <option value="$PROJECT_DIR$/app/mc26_3/fabric" />
-            <option value="$PROJECT_DIR$/app/mc26_3/fabric-zstd-package" />
+            <option value="$PROJECT_DIR$/app/mc1_20_1" />
+            <option value="$PROJECT_DIR$/app/mc1_20_1/forge" />
             <option value="$PROJECT_DIR$/backends" />
             <option value="$PROJECT_DIR$/backends/compression-zstd" />
             <option value="$PROJECT_DIR$/backends/spi" />

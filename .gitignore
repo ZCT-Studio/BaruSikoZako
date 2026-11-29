@@ -42,3 +42,6 @@ htmlcov/
 
 # For Claude
 CLAUDE.local.md
+
+# For AI Picture Recognition
+.screenshots/

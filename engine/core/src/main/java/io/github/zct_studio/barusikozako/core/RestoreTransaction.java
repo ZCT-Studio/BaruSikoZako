@@ -89,11 +89,27 @@ public final class RestoreTransaction {
     }
 
     RestoreResult restore(UUID snapshotId, UUID operationId, Preparation preparation) throws IOException {
-        var request = new Intent(Objects.requireNonNull(operationId), Objects.requireNonNull(snapshotId));
+        return restore(snapshotId, operationId, false, preparation);
+    }
+
+    RestoreResult restore(UUID snapshotId, UUID operationId, boolean recovery, Preparation preparation) throws IOException {
         window.requireExclusiveAccess();
         if (attributes(active) != null) throw new IOException("a restore already requires recovery: " + active);
-        var history = history(request);
+        var archive = window.recoveryDirectory();
+        if (archive != null && !sameStoreDirectory(archive))
+            throw new IOException("Recovery archive directory is unavailable: " + archive);
+        var request = new Intent(Objects.requireNonNull(operationId), Objects.requireNonNull(snapshotId),
+            archive == null ? "" : java.time.Instant.now().toString().replace(':', '-') + "-" +
+                (recovery ? "recovery" : "rollback") + "-" + operationId,
+            archive == null ? "" : HexFormat.of().formatHex(BackupEngine.sha256().digest(target.toString().getBytes(StandardCharsets.UTF_8))));
+        var history = legacyHistory(request);
         if (directoryExists(history)) return recordedResult(history, request);
+        if (archive != null) {
+            sync.force(archive);
+            try (var records = Files.newDirectoryStream(archive, "*-" + operationId)) {
+                for (var existing : records) return recordedResult(existing, request);
+            }
+        }
         if (!sameStoreDirectory(target)) throw new IOException("offline world is absent: " + target);
         // 文件系统无法同步目录元数据时，在创建操作意图前失败
         sync.force(parent);
@@ -206,20 +222,31 @@ public final class RestoreTransaction {
             removedPending = true;
         }
         if (removedPending) sync.force(active);
-        var history = history(intent);
+        var history = legacyHistory(intent);
+        if (committed && !intent.archiveName().isEmpty()) {
+            var archive = window.recoveryDirectory();
+            if (archive == null || !sameStoreDirectory(archive)) throw uncertain("recovery archive disappeared");
+            history = archive.resolve(intent.archiveName());
+        }
         move(active, history, Point.RECORD_ARCHIVED);
         return result(intent, committed, history);
     }
 
     private RestoreResult recordedResult(Path history, Intent intent) throws IOException {
-        if (!intent.equals(parseIntent(record(history, INTENT))))
+        var recorded = parseIntent(record(history, INTENT));
+        if (!intent.operationId().equals(recorded.operationId()) || !intent.snapshotId().equals(recorded.snapshotId())
+            || !recorded.worldIdentity().isEmpty() && !intent.worldIdentity().equals(recorded.worldIdentity()))
             throw new IOException("restore operation identifier was already used for another snapshot");
         boolean committed = marker(history, COMMITTED, intent);
         boolean rolledBack = marker(history, ROLLED_BACK, intent);
-        if (committed == rolledBack || directoryExists(history.resolve(ORIGINAL)) != committed ||
+        boolean deleted = !recorded.archiveName().isEmpty()
+            && history.getFileName().toString().equals(".deleted-" + recorded.archiveName());
+        if (committed == rolledBack || (!deleted && directoryExists(history.resolve(ORIGINAL)) != committed) ||
             attributes(history.resolve(STAGED)) != null || (committed && !marker(history, READY, intent)))
             throw uncertain("invalid archived restore state");
         if (!sameStoreDirectory(target)) throw uncertain("the current world is absent");
+        if (deleted && committed)
+            return new RestoreResult(RestoreResult.Status.RESTORED, Optional.of(intent.operationId()), Optional.empty());
         return result(intent, committed, history);
     }
 
@@ -228,7 +255,7 @@ public final class RestoreTransaction {
             Optional.of(intent.operationId()), committed ? Optional.of(history.resolve(ORIGINAL)) : Optional.empty());
     }
 
-    private Path history(Intent intent) {
+    private Path legacyHistory(Intent intent) {
         return parent.resolve(active.getFileName() + "-" + intent.operationId());
     }
 
@@ -275,8 +302,8 @@ public final class RestoreTransaction {
         if (attrs == null) return null;
         if (!attrs.isRegularFile()) throw new IOException("invalid restore record: " + path);
         try (var in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-            byte[] bytes = in.readNBytes(256);
-            if (bytes.length == 0 || bytes.length == 256 || bytes[bytes.length - 1] != '\n')
+            byte[] bytes = in.readNBytes(512);
+            if (bytes.length == 0 || bytes.length == 512 || bytes[bytes.length - 1] != '\n')
                 throw new IOException("invalid restore record boundary: " + path);
             return new String(bytes, 0, bytes.length - 1, StandardCharsets.US_ASCII);
         }
@@ -293,14 +320,18 @@ public final class RestoreTransaction {
     private Intent parseIntent(String value) throws IOException {
         if (value == null) throw uncertain("restore intent is absent");
         String[] fields = value.split("\n", -1);
-        if (fields.length != 4 || !fields[0].equals(VERSION) || !fields[1].equals(key))
+        if ((fields.length != 4 && fields.length != 6) || !fields[0].equals(VERSION) || !fields[1].equals(key))
             throw uncertain("restore intent version or target does not match");
         try {
             var id = UUID.fromString(fields[2]);
             var snapshot = UUID.fromString(fields[3]);
             if (!id.toString().equals(fields[2]) || !snapshot.toString().equals(fields[3]))
                 throw new IllegalArgumentException("non-canonical identifier");
-            return new Intent(id, snapshot);
+            var archiveName = fields.length == 6 ? fields[4] : "";
+            if (fields.length == 6 && (!archiveName.matches("[0-9TZ.\\-]+-(rollback|recovery)-" + id)
+                || !fields[5].matches("[0-9a-f]{64}")))
+                throw new IllegalArgumentException("invalid recovery archive name");
+            return new Intent(id, snapshot, archiveName, fields.length == 6 ? fields[5] : "");
         } catch (IllegalArgumentException failure) {
             throw new IOException("invalid restore intent identifier: " + active, failure);
         }
@@ -365,9 +396,10 @@ public final class RestoreTransaction {
         return new IOException(detail + ". Keep world offline and inspect " + active);
     }
 
-    private record Intent(UUID operationId, UUID snapshotId) {
+    private record Intent(UUID operationId, UUID snapshotId, String archiveName, String worldIdentity) {
         String data(String key) {
-            return VERSION + "\n" + key + "\n" + operationId + "\n" + snapshotId;
+            var legacy = VERSION + "\n" + key + "\n" + operationId + "\n" + snapshotId;
+            return archiveName.isEmpty() ? legacy : legacy + "\n" + archiveName + "\n" + worldIdentity;
         }
     }
 

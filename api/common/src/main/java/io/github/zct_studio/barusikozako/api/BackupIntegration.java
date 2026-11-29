@@ -17,9 +17,22 @@ package io.github.zct_studio.barusikozako.api;
  *
  * <p>服务文件中的实现类必须能被宿主类加载器加载，并具备 public 无参构造。
  * 同一 mod 同时使用多种方式时，entrypoint 或扩展点优先，服务文件作为回退。
+ *
+ * <p>交付顺序：先 {@link #onBackupService(BackupService)}，再
+ * {@link #onGameContext(GameContext)}。两个回调都在游戏线程之外的集成线程上执行。
  */
 @FunctionalInterface
 public interface BackupIntegration {
     /** 在游戏和任务线程之外的主机集成线程上接收可撤销服务 */
     void onBackupService(BackupService service);
+
+    /**
+     * 接收服务器状态视图，在 {@link #onBackupService(BackupService)} 之后调用一次。
+     *
+     * <p>默认实现为空，只实现备份功能的旧扩展无需改动即可继续工作；需要在线人数、
+     * 世界状态或服务器事件的扩展重写该方法并在其中注册监听器。
+     *
+     * @param context 只读状态视图；服务器停止后其查询会失败，不会返回过期状态
+     */
+    default void onGameContext(GameContext context) {}
 }

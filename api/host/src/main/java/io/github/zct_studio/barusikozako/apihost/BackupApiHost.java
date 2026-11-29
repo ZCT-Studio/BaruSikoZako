@@ -4,6 +4,7 @@
 package io.github.zct_studio.barusikozako.apihost;
 
 import io.github.zct_studio.barusikozako.api.BackupRequest;
+import io.github.zct_studio.barusikozako.api.BackupEvent;
 import io.github.zct_studio.barusikozako.api.BackupService;
 import io.github.zct_studio.barusikozako.api.BackupService.Availability;
 import io.github.zct_studio.barusikozako.api.BackupService.CapabilityState;
@@ -74,6 +75,7 @@ public final class BackupApiHost implements AutoCloseable {
     }
     private static final int MAX_PAGE = 256;
     private final Operations operations;
+    private final BackupObservations observations = new BackupObservations();
     private final TaskRuntime runtime;
     private final ThreadPoolExecutor queries;
     private volatile boolean closed;
@@ -87,6 +89,17 @@ public final class BackupApiHost implements AutoCloseable {
             return worker;
         }, new ThreadPoolExecutor.AbortPolicy());
         queries.allowCoreThreadTimeOut(true);
+    }
+
+    public BackupObservations observations() { return observations; }
+
+    public static void observeCall(BackupService service, String method) {
+        if (service instanceof BackupApiHost.AccessService access) access.observeCall(method);
+    }
+
+    public static AutoCloseable observeEvents(BackupService service, Consumer<BackupEvent> listener) {
+        if (service instanceof BackupApiHost.AccessService access) return access.observeEvents(listener);
+        throw new UnsupportedOperationException("Backup event observation unavailable");
     }
 
     public Binding bind(String trustedIntegration, BoundAccess.Grant grant) {
@@ -136,6 +149,7 @@ public final class BackupApiHost implements AutoCloseable {
         @Override
         public void close() {
             runtime.revoke(access);
+            observations.revoke(access);
             lastOperators.remove(access.owner());
             synchronized (BackupApiHost.this) {
                 for (var rule : List.copyOf(worldRules.getOrDefault(access, java.util.Set.of()))) rule.close();
@@ -146,6 +160,7 @@ public final class BackupApiHost implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        observations.close();
         lastOperators.clear();
         synchronized (this) {
             var rules = worldRules.values().stream().flatMap(java.util.Set::stream).toList();
@@ -162,6 +177,18 @@ public final class BackupApiHost implements AutoCloseable {
 
         private AccessService(BoundAccess access) {
             this.access = access;
+        }
+
+        private void observeCall(String method) {
+            observations.apiCall(access.owner(), method);
+        }
+
+        private AutoCloseable observeEvents(Consumer<BackupEvent> listener) {
+            synchronized (observations) {
+                requireActive();
+                if (!access.mayObserveGlobal()) throw new SecurityException("Global observation is not authorized");
+                return observations.subscribe(access, listener);
+            }
         }
 
         @Override
@@ -205,6 +232,19 @@ public final class BackupApiHost implements AutoCloseable {
                 return new Submission.Rejected(rejected.reason());
             var accepted = (TaskRuntime.Admission.Accepted) admission;
             var result = accepted.receipt().stage();
+            if (observations.listening()) {
+                var kind = enriched instanceof BackupRequest.Backup backup && backup.mode() == BackupRequest.BackupMode.REBUILD
+                    ? BackupEvent.Kind.REBUILD : switch (enriched.kind()) {
+                        case BACKUP -> BackupEvent.Kind.BACKUP;
+                        case VERIFY -> BackupEvent.Kind.VERIFY;
+                        case DELETE -> BackupEvent.Kind.DELETE;
+                        case RESTORE -> BackupEvent.Kind.ROLLBACK_QUEUED;
+                    };
+                var id = Optional.of(accepted.id());
+                observations.publish(new BackupEvent.Operation(kind, access.owner(), id, Optional.empty()));
+                result.thenAccept(outcome -> observations.publish(
+                    new BackupEvent.Operation(kind, access.owner(), id, Optional.of(outcome))));
+            }
             operator.ifPresent(value -> lastOperators.put(access.owner(), value));
             operations.after(enriched, access.owner(), result);
             return new Submission.Accepted(accepted.id(), result);
@@ -254,7 +294,13 @@ public final class BackupApiHost implements AutoCloseable {
             target.put(key, text.length() > 256 ? text.substring(0, 256) : text);
         }
 
-        @Override public Cancellation cancel(TaskId id) { return runtime.cancel(access, id); }
+        @Override public Cancellation cancel(TaskId id) {
+            var result = runtime.cancel(access, id);
+            if (result == Cancellation.REQUESTED && observations.listening())
+                observations.publish(new BackupEvent.Operation(BackupEvent.Kind.CANCEL_TASK, access.owner(),
+                    Optional.of(id), Optional.empty()));
+            return result;
+        }
         @Override public Optional<TaskState> task(TaskId id) { return runtime.task(access, id); }
 
         @Override
@@ -291,6 +337,7 @@ public final class BackupApiHost implements AutoCloseable {
                 requireActive();
                 var rule = new RuleRegistration(access, operations.registerWorldExclusion(access.owner(), pattern));
                 worldRules.computeIfAbsent(access, ignored -> new java.util.HashSet<>()).add(rule);
+                reportOperation(BackupEvent.Kind.REGISTER_WORLD_EXCLUSION);
                 return rule;
             }
         }
@@ -438,6 +485,7 @@ public final class BackupApiHost implements AutoCloseable {
                 requireActive();
                 if (!access.mayConfigure()) throw new SecurityException("Configuration access is not authorized");
                 operations.updateConfiguration(key, value);
+                reportOperation(BackupEvent.Kind.UPDATE_CONFIGURATION);
                 return null;
             });
         }
@@ -461,8 +509,14 @@ public final class BackupApiHost implements AutoCloseable {
                 requireActive();
                 if (!access.mayConfigure()) throw new SecurityException("Configuration access is not authorized");
                 operations.updateBackendConfiguration(backend, key, value);
+                reportOperation(BackupEvent.Kind.UPDATE_BACKEND_CONFIGURATION);
                 return null;
             });
+        }
+
+        private void reportOperation(BackupEvent.Kind kind) {
+            if (observations.listening())
+                observations.publish(new BackupEvent.Operation(kind, access.owner(), Optional.empty(), Optional.empty()));
         }
 
         @Override

@@ -433,6 +433,9 @@ for ((loader, version) in versions) {
     val platformVersions = tasks.register("${loader}PlatformVersions") {
         val output = platformVersionsDir
         val minimum = minimumApiVersion
+        // 版本变了就必须重写常量，否则增量构建会留下旧的最低 API 版本
+        inputs.property("minimumApiVersion", minimum)
+        inputs.property("zstdVersion", zstdVersion)
         outputs.dir(output)
         doLast {
             val file = output.get().file("io/github/zct_studio/barusikozako/platform/PlatformVersions.java").asFile

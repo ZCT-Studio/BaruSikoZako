@@ -214,6 +214,20 @@ public final class BackupEngine {
         }
     }
 
+    public RestoreResult restoreRecovery(Path original, UUID sourceId, UUID operationId, Limits limits,
+                                         RestoreWindow window, StageCheck validation) throws IOException {
+        synchronized (window) {
+            return RestoreTransaction.open(window).restore(sourceId, operationId, true, stage -> {
+                var budget = new StagedDirectoryView.CopyBudget(limits.contentBytes(), limits.entries(), 64);
+                try (var copy = StagedDirectoryView.copy(original, stage, budget, window::requireExclusiveAccess,
+                        path -> !path.toString().equals("session.lock"))) {
+                    copy.moveContentsToParent(stage);
+                }
+                validation.check(stage);
+            });
+        }
+    }
+
     public void readWorld(Repository repository, UUID snapshotId, Limits limits, Path stage,
                           String worldName, boolean container) throws IOException {
         var projection = new WorldRestoreProjection(worldName, container);

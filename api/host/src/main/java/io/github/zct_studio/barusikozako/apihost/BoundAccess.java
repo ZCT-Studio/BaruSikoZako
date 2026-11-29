@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /** 单个集成句柄的主机端策略，独立于请求诊断 */
 public final class BoundAccess {
     public enum Right {
-        BACKUP, VERIFY, RESTORE, DELETE, VIEW, VIEW_OTHERS, SUBSCRIBE, CANCEL, CANCEL_OTHERS, CONFIGURE
+        BACKUP, VERIFY, RESTORE, DELETE, VIEW, VIEW_OTHERS, SUBSCRIBE, CANCEL, CANCEL_OTHERS, CONFIGURE, OBSERVE_GLOBAL
     }
 
     public record Grant(Map<String, Set<Right>> repositories, Set<String> backupSources, Set<String> restoreTargets) {
@@ -105,5 +105,10 @@ public final class BoundAccess {
     boolean mayConfigure() {
         var grant = policy.get();
         return grant != null && grant.repositories().values().stream().anyMatch(rights -> rights.contains(Right.CONFIGURE));
+    }
+
+    boolean mayObserveGlobal() {
+        var grant = policy.get();
+        return grant != null && grant.repositories().values().stream().anyMatch(rights -> rights.contains(Right.OBSERVE_GLOBAL));
     }
 }

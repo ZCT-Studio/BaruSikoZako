@@ -6,6 +6,7 @@ package io.github.zct_studio.barusikozako;
 import io.github.zct_studio.barusikozako.backend.ConfigUnits;
 import io.github.zct_studio.barusikozako.core.BackupExclusions;
 import io.github.zct_studio.barusikozako.runtime.BackupIntegration;
+import io.github.zct_studio.barusikozako.runtime.BackupEvent;
 import io.github.zct_studio.barusikozako.runtime.BackupRequest;
 import io.github.zct_studio.barusikozako.runtime.BackupService;
 import io.github.zct_studio.barusikozako.runtime.BackupService.PageRequest;
@@ -15,6 +16,7 @@ import io.github.zct_studio.barusikozako.runtime.TaskResult;
 import io.github.zct_studio.barusikozako.runtime.TaskState;
 import io.github.zct_studio.barusikozako.runtime.host.BackupApiHost;
 import io.github.zct_studio.barusikozako.runtime.host.BackupApiHost.TimedTask;
+import io.github.zct_studio.barusikozako.runtime.host.ServerEventBus;
 import io.github.zct_studio.barusikozako.runtime.host.BoundAccess.Grant;
 import io.github.zct_studio.barusikozako.runtime.host.BoundAccess.Right;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -68,10 +70,15 @@ public final class BaruSikoZakoServer {
     private static final class WorldWorkers {
         final WorldStartupGate.RestoreNotice restoreNotice;
         final Set<UUID> restoreNoticeRecipients;
+        /** 服务器事件分发：在独立线程回调集成，不占用游戏主线程 */
+        final ServerEventBus events = new ServerEventBus("BaruSikoZako server events");
+        /** 交付给集成的状态视图；会话结束即失效 */
+        final ServerGameContext context;
 
-        WorldWorkers(WorldStartupGate.RestoreNotice restoreNotice) {
+        WorldWorkers(WorldStartupGate.RestoreNotice restoreNotice, MinecraftServer server) {
             this.restoreNotice = restoreNotice;
             restoreNoticeRecipients = restoreNotice == null ? null : new java.util.HashSet<>();
+            this.context = new ServerGameContext(server, events);
         }
 
         final java.util.concurrent.ExecutorService integrations = Executors.newSingleThreadExecutor(action ->
@@ -89,6 +96,10 @@ public final class BaruSikoZakoServer {
         }
 
         void close() {
+            // 先让状态查询失效，再停止事件分发：关闭过程中的变化不产生虚假事件
+            context.stopping();
+            context.close();
+            events.close();
             integrations.shutdownNow();
             schedules.shutdownNow();
             maintenance.shutdownNow();
@@ -101,7 +112,7 @@ public final class BaruSikoZakoServer {
     private static volatile WorldCapture capture;
     private static volatile boolean empty;
     private WorldCapture stoppingCapture;
-    private BackupApiHost host;
+    private volatile BackupApiHost host;
     private volatile String activeBackend = "";
     private volatile BackupService scheduler;
     private volatile MinecraftServer server;
@@ -116,9 +127,14 @@ public final class BaruSikoZakoServer {
 
     public void registerCommands(com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher) {
         for (var provider : BackendRegistry.registered().values()) {
-            dispatcher.register(Commands.literal(provider.keyword())
-                .requires(GameCommandAccess::canManageBackupsConfigs)
-                .then(configCommand(provider.keyword(), provider.defaults(), provider::configure)));
+            var names = provider.keyword().equals("barusikozako_backendzstd")
+                ? List.of(provider.keyword(), "zakobak_zstd", "zakobackup_zstd")
+                : List.of(provider.keyword());
+            for (var name : names) {
+                dispatcher.register(Commands.literal(name)
+                    .requires(GameCommandAccess::canManageBackupsConfigs)
+                    .then(configCommand(provider.keyword(), provider.defaults(), provider::configure)));
+            }
         }
         var selected = configuredBackend();
         for (String name : List.of("barusikozako", "zakobak", "zakobackup")) {
@@ -126,12 +142,33 @@ public final class BaruSikoZakoServer {
         }
     }
 
+    private com.mojang.brigadier.Command<CommandSourceStack> observeCommand(
+            com.mojang.brigadier.Command<CommandSourceStack> command) {
+        return context -> {
+            var running = host;
+            if (running != null && running.observations().listening()) {
+                var source = context.getSource();
+                var input = context.getInput();
+                // 配置值可能包含凭据，只保留命令路径和键名
+                if (context.getNodes().stream().anyMatch(node -> node.getNode().getName().equals("value"))) {
+                    var value = context.getNodes().get(context.getNodes().size() - 1).getRange();
+                    input = input.substring(0, value.getStart()) + "<redacted>";
+                }
+                var player = source.getEntity() instanceof net.minecraft.server.level.ServerPlayer;
+                var playerId = player ? Optional.of(source.getEntity().getUUID()) : Optional.<UUID>empty();
+                running.observations().publish(new BackupEvent.Command(
+                    input, source.getTextName(), playerId));
+            }
+            return command.run(context);
+        };
+    }
+
     private LiteralArgumentBuilder<CommandSourceStack> root(String name, String selected) {
         var root = Commands.literal(name)
             .requires(GameCommandAccess::canManageBackups)
-            .then(Commands.literal("status").executes(context -> status(context.getSource())))
-            .then(Commands.literal("version").executes(context -> version(context.getSource())))
-            .then(Commands.literal("help").executes(context -> help(context.getSource())))
+            .then(Commands.literal("status").executes(observeCommand(context -> status(context.getSource()))))
+            .then(Commands.literal("version").executes(observeCommand(context -> version(context.getSource()))))
+            .then(Commands.literal("help").executes(observeCommand(context -> help(context.getSource()))))
             .then(configCommand("server", ServerConfig.defaults(), values -> {
                 var config = ServerConfig.parse(values);
                 if (!BackendRegistry.registered().containsKey(config.backendKeyword()) &&
@@ -140,18 +177,18 @@ public final class BaruSikoZakoServer {
             }))
             .then(configCommand("api", ApiConfig.defaults(), values -> ApiConfig.parse(values)))
             .then(Commands.literal("list")
-                .executes(context -> list(context.getSource(), 1))
+                .executes(observeCommand(context -> list(context.getSource(), 1)))
                 .then(Commands.literal("page").then(Commands.argument("page",
                         com.mojang.brigadier.arguments.IntegerArgumentType.integer(1))
-                    .executes(context -> list(context.getSource(),
-                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(context, "page")))))
+                    .executes(observeCommand(context -> list(context.getSource(),
+                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(context, "page"))))))
                 .then(Commands.literal("version")
                     .then(Commands.literal("backends")
-                        .executes(context -> listVersionBackends(context.getSource())))
+                        .executes(observeCommand(context -> listVersionBackends(context.getSource()))))
                     .then(Commands.literal("mod")
-                        .executes(context -> listVersionMod(context.getSource())))
+                        .executes(observeCommand(context -> listVersionMod(context.getSource()))))
                     .then(Commands.literal("extensions")
-                        .executes(context -> listVersionExtensions(context.getSource())))))
+                        .executes(observeCommand(context -> listVersionExtensions(context.getSource()))))))
             .then(snapshotSelection("detail", BaruSikoZakoServer::detail))
             .then(snapshotCommand("verify",
                 snapshot -> new BackupRequest.Verify(snapshot, BackupRequest.VerificationLevel.FULL)))
@@ -162,20 +199,28 @@ public final class BaruSikoZakoServer {
                 return submit(source, new BackupRequest.Restore(snapshot.snapshot(), SOURCE));
             }))
             .then(taskCommand("cancel", true))
+            .then(Commands.literal("recovery")
+                .then(recoverySelector(false, false))
+                .then(Commands.literal("force").then(recoverySelector(true, false)))
+                .then(Commands.literal("clean").then(recoverySelector(false, true))
+                    .then(Commands.literal("other").then(recoverySelector(true, true)))))
+            .then(Commands.literal("clean").then(Commands.literal("recovery")
+                .then(recoverySelector(false, true))
+                .then(Commands.literal("other").then(recoverySelector(true, true)))))
             .then(taskCommand("task", false)
-                .executes(context -> listTasks(context.getSource(), 1))
+                .executes(observeCommand(context -> listTasks(context.getSource(), 1)))
                 .then(Commands.literal("page").then(Commands.argument("page",
                         com.mojang.brigadier.arguments.IntegerArgumentType.integer(1))
-                    .executes(context -> listTasks(context.getSource(),
-                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(context, "page"))))));
+                    .executes(observeCommand(context -> listTasks(context.getSource(),
+                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(context, "page")))))));
         var backup = Commands.literal("backup")
-            .executes(context -> submitBackup(context.getSource(), BackupRequest.BackupMode.CONFIGURED,
-                Optional.empty(), Optional.empty()))
+            .executes(observeCommand(context -> submitBackup(context.getSource(), BackupRequest.BackupMode.CONFIGURED,
+                Optional.empty(), Optional.empty())))
             .then(Commands.literal("note")
                 .then(Commands.argument("note", com.mojang.brigadier.arguments.StringArgumentType.greedyString())
-                    .executes(context -> submitBackup(context.getSource(), BackupRequest.BackupMode.CONFIGURED,
+                    .executes(observeCommand(context -> submitBackup(context.getSource(), BackupRequest.BackupMode.CONFIGURED,
                         Optional.empty(),
-                        Optional.of(com.mojang.brigadier.arguments.StringArgumentType.getString(context, "note"))))));
+                        Optional.of(com.mojang.brigadier.arguments.StringArgumentType.getString(context, "note")))))));
         for (var provider : BackendRegistry.registered().values()) {
             if (!provider.keyword().equals(selected)) continue;
             for (var command : provider.commands()) {
@@ -185,7 +230,7 @@ public final class BaruSikoZakoServer {
                     node = snapshotSelection(command.keyword(), (source, baseline) ->
                         backendBackup(source, provider.keyword(), mode, Optional.of(baseline.snapshot())));
                 } else {
-                    node.executes(context -> backendBackup(context.getSource(), provider.keyword(), mode, Optional.empty()));
+                    node.executes(observeCommand(context -> backendBackup(context.getSource(), provider.keyword(), mode, Optional.empty())));
                 }
                 backup.then(node);
             }
@@ -224,16 +269,16 @@ public final class BaruSikoZakoServer {
         return Commands.literal(name)
             .then(snapshotUuid(action))
             .then(Commands.literal("fullname").then(Commands.argument("folder", StringArgumentType.word())
-                .executes(context -> withSnapshotFolder(context.getSource(), StringArgumentType.getString(context, "folder"), action))))
+                .executes(observeCommand(context -> withSnapshotFolder(context.getSource(), StringArgumentType.getString(context, "folder"), action)))))
             .then(Commands.argument("time", StringArgumentType.greedyString())
                 .suggests((context, builder) -> suggestSnapshots(builder, item -> item.createdAt().toString()))
-                .executes(context -> withSnapshotTime(context.getSource(), StringArgumentType.getString(context, "time"), action)));
+                .executes(observeCommand(context -> withSnapshotTime(context.getSource(), StringArgumentType.getString(context, "time"), action))));
     }
 
     private LiteralArgumentBuilder<CommandSourceStack> snapshotUuid(
             ToIntBiFunction<CommandSourceStack, BackupService.SnapshotInfo> action) {
         return Commands.literal("fromuuid").then(Commands.argument("uuid", StringArgumentType.word())
-            .executes(context -> withId(context.getSource(), StringArgumentType.getString(context, "uuid"), action)));
+            .executes(observeCommand(context -> withId(context.getSource(), StringArgumentType.getString(context, "uuid"), action))));
     }
 
     private CompletableFuture<Suggestions> suggestSnapshots(
@@ -334,12 +379,97 @@ public final class BaruSikoZakoServer {
     }
 
     private LiteralArgumentBuilder<CommandSourceStack> taskCommand(String name, boolean cancel) {
-        return Commands.literal(name)
+        var command = Commands.literal(name)
             .then(Commands.literal("fromid").then(Commands.argument("id", StringArgumentType.greedyString())
-                .executes(context -> executeTaskCommand(context.getSource(), StringArgumentType.getString(context, "id"), cancel))))
+                .executes(observeCommand(context -> executeTaskCommand(context.getSource(), StringArgumentType.getString(context, "id"), cancel)))))
             .then(Commands.argument("time", StringArgumentType.greedyString())
                 .suggests((context, builder) -> suggestTasks(builder, cancel, task -> task.submittedAt().toString()))
-                .executes(context -> taskByTime(context.getSource(), StringArgumentType.getString(context, "time"), cancel)));
+                .executes(observeCommand(context -> taskByTime(context.getSource(), StringArgumentType.getString(context, "time"), cancel))));
+        if (cancel) command
+            .then(Commands.literal("rollback").executes(observeCommand(context -> cancelRollback(context.getSource(), false))))
+            .then(Commands.literal("recovery").executes(observeCommand(context -> cancelRollback(context.getSource(), true))));
+        return command;
+    }
+
+    private com.mojang.brigadier.builder.RequiredArgumentBuilder<CommandSourceStack, String> recoverySelector(
+            boolean other, boolean clean) {
+        return Commands.argument("point", StringArgumentType.greedyString())
+            .suggests((context, builder) -> {
+                var active = server;
+                if (active == null) return builder.buildFuture();
+                var world = active.getWorldPath(LevelResource.ROOT);
+                return CompletableFuture.supplyAsync(() -> {
+                    try {
+                        RecoveryPoints.suggestions(world.toRealPath(), other, builder.getRemaining()).forEach(builder::suggest);
+                    } catch (IOException unavailable) {
+                        LOG.log(System.Logger.Level.DEBUG, "Recovery completion unavailable", unavailable);
+                    }
+                    return builder.build();
+                });
+            }).executes(observeCommand(context -> recoveryCommand(context.getSource(), StringArgumentType.getString(context, "point"), other, clean)));
+    }
+
+    private int recoveryCommand(CommandSourceStack source, String selector, boolean other, boolean clean) {
+        var active = server;
+        if (active == null) return 0;
+        var eventHost = host;
+        var actor = source.getTextName();
+        var path = active.getWorldPath(LevelResource.ROOT);
+        CompletableFuture.runAsync(() -> {
+            try {
+                var world = path.toRealPath();
+                boolean different = false;
+                if (clean) {
+                    RecoveryPoints.locked(() -> {
+                        RecoveryPoints.clean(world, selector, other);
+                        return null;
+                    });
+                } else {
+                    different = WorldStartupGate.queueRecovery(world, selector, other);
+                }
+                String message = clean ? "recovery.cleaned" : different ? "recovery.forced" : "recovery.queued";
+                reportOperation(eventHost, clean ? BackupEvent.Kind.RECOVERY_CLEANED : BackupEvent.Kind.RECOVERY_QUEUED,
+                    actor);
+                active.execute(() -> Chat.line(source, Chat.Tone.SUCCESS, Translations.text(source, message)));
+            } catch (IOException | IllegalArgumentException failure) {
+                LOG.log(System.Logger.Level.WARNING, "Recovery command failed", failure);
+                active.execute(() -> Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "recovery.failed")));
+            }
+        });
+        return 1;
+    }
+
+    private int cancelRollback(CommandSourceStack source, boolean recovery) {
+        var running = server;
+        if (running == null) {
+            Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "command.service_unavailable"));
+            return 0;
+        }
+        var world = running.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
+        var eventHost = host;
+        var actor = source.getTextName();
+        CompletableFuture.runAsync(() -> {
+            try {
+                boolean cancelled = WorldStartupGate.cancelQueuedRestore(world.toRealPath(), recovery);
+                if (cancelled) reportOperation(eventHost,
+                    recovery ? BackupEvent.Kind.CANCEL_RECOVERY : BackupEvent.Kind.CANCEL_ROLLBACK, actor);
+                running.execute(() -> {
+                    Chat.line(source, cancelled ? Chat.Tone.SUCCESS : Chat.Tone.FAILURE,
+                        Translations.text(source, recovery
+                            ? (cancelled ? "recovery.cancelled" : "recovery.missing")
+                            : (cancelled ? "cancel.rollback_done" : "cancel.rollback_missing")));
+                });
+            } catch (IOException failure) {
+                System.getLogger("BaruSikoZako").log(System.Logger.Level.WARNING, "Could not cancel queued rollback", failure);
+                running.execute(() -> Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "cancel.rollback_failed")));
+            }
+        });
+        return 1;
+    }
+
+    private static void reportOperation(BackupApiHost host, BackupEvent.Kind kind, String actor) {
+        if (host != null && host.observations().listening())
+            host.observations().publish(new BackupEvent.Operation(kind, actor, Optional.empty(), Optional.empty()));
     }
 
     private CompletableFuture<Suggestions> suggestTasks(SuggestionsBuilder builder, boolean cancel,
@@ -486,9 +616,11 @@ public final class BaruSikoZakoServer {
         if (workers != null) return;
         this.server = server;
         loadStartupInfo(server);
-        var next = new WorldWorkers(WorldStartupGate.takeRestoreNotice(server.getWorldPath(LevelResource.ROOT)));
+        var next = new WorldWorkers(WorldStartupGate.takeRestoreNotice(server.getWorldPath(LevelResource.ROOT)), server);
         workers = next;
         empty = false;
+        // 启动时的初始人数只作为基线：初始空服不会产生 server.empty
+        next.context.started(server.getPlayerList().getPlayerCount());
         next.integrations.execute(() -> start(server, next));
         notifyStartup();
     }
@@ -582,6 +714,9 @@ public final class BaruSikoZakoServer {
 
     public void tickEnd(MinecraftServer server) {
         captureTick(server, WorldCapture.Edge.TICK_END);
+        var session = workers;
+        // 每 tick 采样一次：人数只会在 tick 中变化，因此边沿不会漏检
+        if (session != null) session.context.updatePlayers(server.getPlayerList().getPlayerCount());
         var display = progressDisplay;
         if (display != null) display.tick(server);
         if (!firstPlayerNoticeSent) {
@@ -599,7 +734,6 @@ public final class BaruSikoZakoServer {
                 break;
             }
         }
-        var session = workers;
         if (session == null || session.restoreNotice == null) return;
         for (var player : server.getPlayerList().getPlayers()) {
             var language = PlayerLanguage.get(player);
@@ -619,24 +753,29 @@ public final class BaruSikoZakoServer {
 
     private LiteralArgumentBuilder<CommandSourceStack> configCommand(
         String filename, Map<String, String> defaults, YamlSettings.Validator validator) {
-        return Commands.literal("config").executes(context -> configPath(context.getSource(), filename))
+        return Commands.literal("config").executes(observeCommand(context -> configPath(context.getSource(), filename)))
             .then(Commands.literal("get").then(Commands.argument("key", StringArgumentType.word())
                 .suggests((context, builder) -> suggestConfigKeys(defaults, builder))
-                .executes(context -> configGet(context.getSource(), filename, defaults,
-                    StringArgumentType.getString(context, "key")))))
+                .executes(observeCommand(context -> configGet(context.getSource(), filename, defaults,
+                    StringArgumentType.getString(context, "key"))))))
             .then(Commands.literal("set").then(Commands.argument("key", StringArgumentType.word())
                 .suggests((context, builder) -> suggestConfigKeys(defaults, builder))
-                .then(Commands.argument("value", StringArgumentType.greedyString()).executes(context -> {
+                .then(Commands.argument("value", StringArgumentType.greedyString()).executes(observeCommand(context -> {
                     var source = context.getSource();
                     var key = StringArgumentType.getString(context, "key");
                     var value = StringArgumentType.getString(context, "value");
                     try {
                         var active = workers;
                         if (active == null) return 0;
+                        var eventHost = host;
+                        var actor = source.getTextName();
                         active.integrations.execute(() -> {
                             try {
                                 var file = LoaderBridge.configDirectory().resolve("barusikozako").resolve(filename + ".yml");
                                 YamlSettings.change(file, defaults, key, value, validator);
+                                reportOperation(eventHost, filename.equals("server") || filename.equals("api")
+                                    ? BackupEvent.Kind.UPDATE_CONFIGURATION : BackupEvent.Kind.UPDATE_BACKEND_CONFIGURATION,
+                                    actor);
                                 Chat.line(source, Chat.Tone.SUCCESS, Translations.text(source, "command.config_saved"));
                             } catch (IOException | IllegalArgumentException failure) {
                                 LOG.log(System.Logger.Level.WARNING, "Configuration rejected", failure);
@@ -647,7 +786,7 @@ public final class BaruSikoZakoServer {
                     } catch (java.util.concurrent.RejectedExecutionException unavailable) {
                         return 0;
                     }
-                }))));
+                })))));
     }
 
     private static java.util.concurrent.CompletableFuture<Suggestions> suggestConfigKeys(
@@ -796,7 +935,7 @@ public final class BaruSikoZakoServer {
             if (capture != null) LOG.log(System.Logger.Level.WARNING,
                 "Online backups capture files while the server runs; cross-file state is not atomic");
             integrationAuthorization = api.authorization();
-            integrationNotes = activateIntegrations(running, api);
+            integrationNotes = activateIntegrations(running, api, session);
         } catch (IOException | RuntimeException failure) {
             LOG.log(System.Logger.Level.ERROR, "BaruSikoZako unavailable: failed to load server configuration", failure);
         }
@@ -842,7 +981,7 @@ public final class BaruSikoZakoServer {
      * 激活所有被发现的集成。授权关闭时不做任何名单检查，并授予全部权限；
      * 开启时按 api.yml 的三份名单判定，未列名的集成只记录不激活。
      */
-    private List<IntegrationNote> activateIntegrations(BackupApiHost host, ApiConfig api) {
+    private List<IntegrationNote> activateIntegrations(BackupApiHost host, ApiConfig api, WorldWorkers session) {
         var notes = new ArrayList<IntegrationNote>();
         var accepted = new java.util.HashSet<String>();
         boolean authorized = api.authorization();
@@ -863,7 +1002,7 @@ public final class BaruSikoZakoServer {
             }
             boolean maintenance = !authorized || api.maintenanceIntegrations().contains(id);
             var rights = EnumSet.of(Right.BACKUP, Right.VERIFY, Right.VIEW, Right.SUBSCRIBE, Right.CANCEL);
-            if (maintenance) rights.addAll(EnumSet.of(Right.RESTORE, Right.DELETE));
+            if (maintenance) rights.addAll(EnumSet.of(Right.RESTORE, Right.DELETE, Right.OBSERVE_GLOBAL));
             var grant = new Grant(Map.of(REPOSITORY, rights), Set.of(SOURCE), maintenance ? Set.of(SOURCE) : Set.of());
             var binding = host.bind(id, grant);
             try {
@@ -875,6 +1014,13 @@ public final class BaruSikoZakoServer {
                     continue;
                 }
                 integration.onBackupService(binding.service());
+                // 服务之后交付状态视图；旧扩展使用接口默认实现，二进制兼容
+                try {
+                    integration.onGameContext(session.context);
+                } catch (Throwable failure) {
+                    LOG.log(System.Logger.Level.WARNING,
+                        "Integration {0} did not accept its game context ({1})", id, failure.getClass().getName());
+                }
                 LOG.log(System.Logger.Level.INFO, "Integration {0} activated (maintenance={1})", id, maintenance);
                 notes.add(new IntegrationNote(id, version, IntegrationNote.State.ACTIVATED, null));
             } catch (Throwable failure) {
@@ -885,6 +1031,11 @@ public final class BaruSikoZakoServer {
                     failure.getClass().getSimpleName()));
             }
         }
+        // 全部集成拿到上下文之后再发布启动事件：注册发生在交付过程中，不会错过事件
+        session.events.publishStarted();
+        if (session.restoreNotice != null && session.restoreNotice.operation() != null)
+            host.observations().publish(session.restoreNotice.operation());
+        session.events.publishPlayerCount(session.context.getOnlinePlayerCount());
         return List.copyOf(notes);
     }
 
@@ -1506,3 +1657,4 @@ public final class BaruSikoZakoServer {
             "command.snapshot_not_found", action);
     }
 }
+

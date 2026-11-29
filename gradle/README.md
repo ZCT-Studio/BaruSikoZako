@@ -95,6 +95,20 @@ int permission = /*? if mc < 1.21.11 {*/3/*?} else {*/4/*?}*/;
 
 本体和 API 分别导出安装包。Forge 和 NeoForge 编译可选集成入口时使用 API 项目的类型，运行时从服务器安装的 API JAR 加载这些公开类型。根任务 `buildProducts` 导出内置 Zstd 的本体和独立 API。Zstd 保留独立模组 ID 和构建任务。Fabric 的 Zstd 封装位于同一版本下的 `fabric-zstd-package`，构建后的后端 JAR 随本体嵌套打包。
 
+## 恢复点
+
+成功切换存档后，原世界归档到游戏目录的 `barusikozako/recovery/<存档文件夹名>/<UTC 时间>-<事件>-<UUID>/`。事件为 `rollback` 或 `recovery`，时间中的冒号用连字符表示。同一存档按路径标识匹配。恢复目录和目标存档须位于同一文件系统，以原子移动归档被替换的世界。
+
+| 指令 | 用途 |
+| --- | --- |
+| `/barusikozako recovery <恢复点>` | 在下次打开当前存档时恢复 |
+| `/barusikozako recovery force <存档名>:<恢复点>` | 允许选择另一个存档的恢复点，并提示跨存档恢复 |
+| `/barusikozako recovery clean <恢复点>` | 清理当前存档的恢复点 |
+| `/barusikozako recovery clean other <存档名>:<恢复点>` | 按完整选择器清理恢复点 |
+| `/barusikozako cancel recovery` | 取消当前存档尚未执行的恢复 |
+
+恢复点选择支持 Tab 补全。已被排队的恢复点会受到清理保护，执行恢复时也会保存切换前的世界。旧式同级恢复目录继续手动处理。
+
 ## 安装产物
 
 用根任务 `buildProducts` 构建当前所选目标，或运行单个目标的 `assemble`。可安装 JAR 会移至根目录 `build_product/`，按产品类型分目录。文件名中的版本号以 `v` 开头。导出成功且依赖该 JAR 的任务完成后，Gradle 删除原文件。

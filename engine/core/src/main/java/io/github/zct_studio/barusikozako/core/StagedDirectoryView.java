@@ -333,6 +333,15 @@ public final class StagedDirectoryView implements ReadView {
         }
     }
 
+    void moveContentsToParent(Path parent) throws IOException {
+        if (!root.getParent().equals(parent)) throw new IOException("Invalid recovery staging path");
+        try (var entries = Files.newDirectoryStream(root)) {
+            for (var entry : entries) {
+                Files.move(entry, parent.resolve(entry.getFileName()), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            }
+        }
+    }
+
     private static final class SourceChanged extends IOException {
         private final boolean complete;
         private SourceChanged(String message) { this(message, false); }

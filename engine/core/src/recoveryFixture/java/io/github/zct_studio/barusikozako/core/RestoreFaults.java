@@ -59,11 +59,47 @@ public final class RestoreFaults {
             checkFailureCases(root, sync, nativeSync);
             checkUnknownState(root, sync, nativeSync);
             checkCorruptRecord(root, sync, nativeSync);
+            checkNamedRecovery(root, sync, nativeSync);
             System.out.printf("Restore fault suite passed: %d forward, %d rollback crash points. "
                 + "Directory persistence: %s.%n", FORWARD.size(), ROLLBACK.size(),
                 nativeSync ? "native directory force" : "native fail-closed verified; process-crash fixture");
         } finally {
             BackupEngine.deleteStage(root);
+        }
+    }
+
+    private static void checkNamedRecovery(Path root, RestoreTransaction.DirectorySync sync, boolean nativeSync)
+            throws Exception {
+        var test = world(root, "named-recovery");
+        var archive = Files.createDirectories(test.resolve("recovery").resolve("world"));
+        require(runChild(test, "install", Point.COMMIT_PERSISTED, nativeSync) == HALT,
+            "named archive install did not halt");
+        try (var window = FixtureWindow.open(test)) {
+            var transaction = transaction(window, sync);
+            var result = transaction.recover();
+            var saved = result.previousWorld().orElseThrow();
+            require(saved.getParent().getParent().equals(archive), "archive is outside the world group");
+            require(saved.getParent().getFileName().toString().contains("-rollback-"), "missing rollback event");
+            require(marker(saved).equals(ORIGINAL), "archive lost the original world");
+            var nextId = UUID.randomUUID();
+            var next = transaction.restore(OPERATION, nextId, true, stage -> {
+                try (var view = StagedDirectoryView.copy(saved, stage,
+                        new StagedDirectoryView.CopyBudget(1024, 16, 8), window::requireExclusiveAccess)) {
+                    view.moveContentsToParent(stage);
+                }
+            });
+            require(marker(window.target()).equals(ORIGINAL), "recovery point did not restore the old world");
+            var previous = next.previousWorld().orElseThrow();
+            require(previous.getParent().getFileName().toString().contains("-recovery-"), "missing recovery event");
+            require(marker(previous).equals(RESTORED), "recovery did not preserve the displaced world");
+            var cleaned = previous.getParent().resolveSibling(".deleted-" + previous.getParent().getFileName());
+            Files.move(previous.getParent(), cleaned);
+            BackupEngine.deleteStage(cleaned.resolve("original"));
+            var replay = transaction.restore(OPERATION, nextId, true, stage -> {
+                throw new AssertionError("cleaned recovery operation was replayed");
+            });
+            require(replay.status() == RestoreResult.Status.RESTORED && replay.previousWorld().isEmpty(),
+                "cleaned archive did not preserve the completion receipt");
         }
     }
 
@@ -260,6 +296,12 @@ public final class RestoreFaults {
     }
 
     private record FixtureWindow(Path target, FileChannel channel, FileLock lock) implements RestoreWindow {
+        @Override
+        public Path recoveryDirectory() {
+            var directory = target.getParent().resolve("recovery").resolve("world");
+            return Files.isDirectory(directory) ? directory : null;
+        }
+
         static FixtureWindow open(Path root) throws IOException {
             var channel = FileChannel.open(root.resolve(".fixture-platform.lock"), StandardOpenOption.CREATE,
                 StandardOpenOption.WRITE);
