@@ -259,7 +259,12 @@ public interface BackupService {
     }
 
     /** 快照的存储布局；旧后端可能不提供 */
-    enum SnapshotLayout { FULL, INCREMENTAL, DIFFERENTIAL }
+    enum SnapshotLayout {
+        FULL, INCREMENTAL, DIFFERENTIAL,
+        FIXED_CHUNKS, CDC,
+        FULL_FIXED_CHUNKS, INCREMENTAL_FIXED_CHUNKS, DIFFERENTIAL_FIXED_CHUNKS,
+        FULL_CDC, INCREMENTAL_CDC, DIFFERENTIAL_CDC
+    }
 
     /** 备份操作人；缺少该记录时界面显示为 Server */
     record BackupOperator(String name, Optional<java.util.UUID> id) {

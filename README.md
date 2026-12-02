@@ -16,7 +16,7 @@ BaruSikoZako（杂鱼备份）是一个使用起来简单、具有丰富扩展�
 - **在线备份：** 无需关闭游戏或服务器即可创建备份。
 - **一致性捕获：** 协调世界保存，检测文件变化，并提供严格与宽松两种一致性模式。
 - **异步处理：** 在后台执行复制、压缩等耗时操作。
-- **多种备份模式：** 内置 Zstd 后端支持全量、增量与差异备份。
+- **多种备份模式：** 内置 Zstd 后端支持全量、增量、差异、固定分块与 FastCDC 可变分块去重及传统与去重组合备份，并提供数量/时间保留策略与垃圾回收。
 - **自动备份：** 支持手动触发与定时备份。
 - **完整校验：** 在恢复前检查快照及归档的完整性。
 - **存档回滚：** 在世界加载前执行恢复，并在恢复后通知玩家。
@@ -95,6 +95,7 @@ BaruSikoZako（杂鱼备份）是一个使用起来简单、具有丰富扩展�
 | `/barusikozako status` | 查看服务状态 |
 | `/barusikozako config` | 查看配置 |
 | `/barusikozako version` | 查看版本及集成信息 |
+| `/zakobak_zstd gc` | 手动触发 Zstd 垃圾回收（清理过期快照与未引用去重块） |
 
 快照可通过 UTC 时间、`fromuuid <uuid>` 或 `fullname <时间--UUID>` 选择。
 
@@ -162,7 +163,7 @@ java -jar mod.jar -w world status
 | 路径 | 用途 |
 | --- | --- |
 | `config/barusikozako/server.yml` | 备份周期、捕获策略及运行配置 |
-| `config/barusikozako/barusikozako_backendzstd.yml` | Zstd 压缩、备份模式及轮换策略 |
+| `config/barusikozako/barusikozako_backendzstd.yml` | Zstd 压缩、备份模式、去重、轮换与保留策略 |
 | `config/barusikozako/api.yml` | 第三方集成授权 |
 | `config/barusikozako/progress.yml` | 游戏内任务进度展示 |
 | `config/barusikozako/world.gitignore` | 世界文件排除规则 |
@@ -186,7 +187,7 @@ BaruSikoZako 提供可替换的存储后端与公开集成接口。
 
 集成授权通过 `api.yml` 配置，默认关闭。
 
-关闭授权检查时，所有被发现的第三方集成均获得完整权限。启用授权检查后，可以限制允许接入的集成，并单独授予恢复与删除权限。
+关闭授权检查时，所有被发现的第三方集成均获得完整权限。启用授权检查后，可以限制允许接入的集成，并单独授予恢复与删除权限。若 `api.yml` 无法读取或校验失败，框架会默认拒绝全部外部集成接入。
 
 请仅安装可信来源的模组及扩展，并谨慎配置 WebUI 的网络访问权限。
 
@@ -221,7 +222,7 @@ Unlike traditional backup mods that directly copy and compress world files, Baru
 - **Online backups:** Create backups without stopping the game or server.
 - **Consistency-aware capture:** Coordinate world saves, detect file changes, and choose between strict and relaxed consistency modes.
 - **Asynchronous processing:** Perform time-consuming copying and compression in background tasks.
-- **Multiple backup modes:** Full, incremental and differential backups with the bundled Zstd backend.
+- **Multiple backup modes:** Full, incremental, differential, fixed-chunk and FastCDC deduplicated, and combined modes, with count/age retention policies and garbage collection in the bundled Zstd backend.
 - **Scheduled backups:** Create backups manually or automatically.
 - **Full verification:** Check snapshot and archive integrity before restoration.
 - **World rollback:** Restore worlds before loading and notify players after restoration.
@@ -300,6 +301,7 @@ Run server commands as an administrator or from the server console. Omit the lea
 | `/barusikozako status` | Show service status |
 | `/barusikozako config` | Show configuration |
 | `/barusikozako version` | Show version and integration information |
+| `/zakobak_zstd gc` | Run Zstd garbage collection (expired snapshots and unreferenced blocks) |
 
 Select snapshots using a UTC timestamp, `fromuuid <uuid>`, or `fullname <timestamp--uuid>`.
 
@@ -367,7 +369,7 @@ The following paths are relative to the game root.
 | Path | Purpose |
 | --- | --- |
 | `config/barusikozako/server.yml` | Backup intervals, capture policies and runtime settings |
-| `config/barusikozako/barusikozako_backendzstd.yml` | Zstd compression, backup modes and rollover policies |
+| `config/barusikozako/barusikozako_backendzstd.yml` | Zstd compression, backup modes, deduplication, rollover and retention policies |
 | `config/barusikozako/api.yml` | Third-party integration authorisation |
 | `config/barusikozako/progress.yml` | In-game task progress display |
 | `config/barusikozako/world.gitignore` | World file exclusion rules |
@@ -384,13 +386,14 @@ BaruSikoZako provides pluggable storage backends and public integration interfac
 - **Backend SPI:** Implement and register custom storage backends.
 - **Integration API:** Query snapshots, start backups, verify snapshots, cancel tasks and subscribe to task results.
 - **Lifecycle hooks:** Execute custom logic before and after backup, verification, deletion and rollback operations.
+- **Observation events:** Subscribe to backup commands, operations and third-party API calls via `BackupService.subscribeEvents` (configuration values are redacted; when authorisation is enabled, global observation requires maintenance rights).
 - **Cross-loader integration:** Register integrations and lifecycle hooks through Java ServiceLoader, alongside loader-specific integration mechanisms.
 
 ## Security and authorisation
 
 Integration authorisation is configured through `api.yml` and is disabled by default.
 
-When authorisation checks are disabled, all discovered third-party integrations receive full rights. Enabling authorisation allows administrators to restrict integrations and separately grant restoration and deletion permissions.
+When authorisation checks are disabled, all discovered third-party integrations receive full rights. Enabling authorisation allows administrators to restrict integrations and separately grant restoration and deletion permissions. If `api.yml` cannot be read or fails validation, all external integrations are denied by default.
 
 Only install trusted mods and extensions, and configure Web UI network access carefully.
 

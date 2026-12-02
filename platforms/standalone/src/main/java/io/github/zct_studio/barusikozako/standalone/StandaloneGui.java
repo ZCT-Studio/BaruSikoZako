@@ -44,7 +44,11 @@ import javax.swing.UIManager;
  */
 public final class StandaloneGui {
     private static final String[] MODES = {
-        "configured", "full", "incremental", "differential", "rebuild", "fixed-chunks"
+        "configured", "full", "incremental", "differential",
+        "fixed-chunks", "cdc",
+        "full_fixed-chunks", "incremental_fixed-chunks", "differential_fixed-chunks",
+        "full_cdc", "incremental_cdc", "differential_cdc",
+        "rebuild"
     };
 
     private StandaloneGui() {}
@@ -293,18 +297,37 @@ public final class StandaloneGui {
                     case "differential" -> Workstation.BackupMode.DIFFERENTIAL;
                     case "rebuild" -> Workstation.BackupMode.REBUILD;
                     case "fixed-chunks" -> Workstation.BackupMode.FIXED_CHUNKS;
+                    case "cdc" -> Workstation.BackupMode.CDC;
+                    case "full_fixed-chunks" -> Workstation.BackupMode.FULL_FIXED_CHUNKS;
+                    case "incremental_fixed-chunks" -> Workstation.BackupMode.INCREMENTAL_FIXED_CHUNKS;
+                    case "differential_fixed-chunks" -> Workstation.BackupMode.DIFFERENTIAL_FIXED_CHUNKS;
+                    case "full_cdc" -> Workstation.BackupMode.FULL_CDC;
+                    case "incremental_cdc" -> Workstation.BackupMode.INCREMENTAL_CDC;
+                    case "differential_cdc" -> Workstation.BackupMode.DIFFERENTIAL_CDC;
                     default -> Workstation.BackupMode.CONFIGURED;
                 };
                 var note = noteField.getText().trim();
                 UUID baseline = null;
-                if (mode == Workstation.BackupMode.DIFFERENTIAL || mode == Workstation.BackupMode.REBUILD) {
+                if (mode == Workstation.BackupMode.REBUILD) {
                     var selected = snapshotList.getSelectedValue();
-                    if (selected == null) throw new IOException("差分/重建模式需要先选择一个基线快照 / select a baseline snapshot");
+                    if (selected == null) throw new IOException("重建模式需要先选择一个基线快照 / select a baseline snapshot");
                     baseline = selected.id();
+                } else if (mode == Workstation.BackupMode.DIFFERENTIAL
+                        || mode == Workstation.BackupMode.DIFFERENTIAL_FIXED_CHUNKS
+                        || mode == Workstation.BackupMode.DIFFERENTIAL_CDC) {
+                    var selected = snapshotList.getSelectedValue();
+                    if (selected != null && isCompatibleDifferentialBaseline(mode, selected.layout()))
+                        baseline = selected.id();
                 }
                 var snapshot = workstation.backup(mode, note.isEmpty() ? null : note, baseline, progress);
                 progress.message("备份完成 / Backup complete: " + snapshot.folderName());
             });
+        }
+
+        private static boolean isCompatibleDifferentialBaseline(Workstation.BackupMode mode, String layout) {
+            if (mode == Workstation.BackupMode.DIFFERENTIAL) return "FULL".equals(layout);
+            return "FULL".equals(layout) || "FIXED_CHUNKS".equals(layout) || "CDC".equals(layout)
+                || "FULL_FIXED_CHUNKS".equals(layout) || "FULL_CDC".equals(layout);
         }
 
         private void refresh() {

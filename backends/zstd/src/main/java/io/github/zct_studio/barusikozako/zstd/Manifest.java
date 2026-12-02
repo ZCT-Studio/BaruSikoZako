@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -32,7 +33,9 @@ import tools.jackson.core.json.JsonFactory;
 final class Manifest {
     static final long FORMAT = 1L;
     static final long CHUNK_FORMAT = 2L;
+    static final long DEDUP_FORMAT = 4L;
     private static final String FIXED_CHUNKS = "sha256-fixed-65536";
+    private static final String DEDUP_V4 = "dedup-v4";
     private static final String TRIGGER_METADATA = "trigger-metadata";
     private static final String CAPTURE_CONSISTENCY = "capture-consistency";
     private static final int LINE_LIMIT = 64 * 1024;
@@ -41,24 +44,55 @@ final class Manifest {
 
     private Manifest() {}
 
+    record DedupHeader(ZstdMode.DedupKind kind, ZstdMode.HashAlgorithm hashAlgorithm,
+                       int chunkSize, int minChunkSize, int avgChunkSize, int maxChunkSize,
+                       boolean deduplication, boolean independentManifest, Snapshot.Layout layout,
+                       boolean isolatedPool) {
+        int effectiveMaxChunkBytes() {
+            return kind == ZstdMode.DedupKind.FIXED_CHUNKS ? chunkSize : maxChunkSize;
+        }
+    }
+
+    record ParsedHeader(Snapshot snapshot, DedupHeader dedup) {}
+
     static void header(OutputStream out, Snapshot snapshot) throws IOException {
         header(out, snapshot, FORMAT);
     }
 
     static void header(OutputStream out, Snapshot snapshot, long format) throws IOException {
+        header(out, snapshot, format, null);
+    }
+
+    static void header(OutputStream out, Snapshot snapshot, long format, DedupHeader dedup) throws IOException {
         writeLine(out, json -> {
             json.writeStringProperty("backend", "zstd");
             json.writeNumberProperty("format", format);
             json.writeStringProperty("id", snapshot.id().toString());
             json.writeStringProperty("createdAt", snapshot.createdAt().toString());
             json.writeStringProperty("source", snapshot.source());
-            json.writeStringProperty("consistency", snapshot.consistency().name().toLowerCase(java.util.Locale.ROOT));
+            json.writeStringProperty("consistency", snapshot.consistency().name().toLowerCase(Locale.ROOT));
             json.writeName("requiredFeatures");
             json.writeStartArray();
             if (format == CHUNK_FORMAT) json.writeString(FIXED_CHUNKS);
+            if (format == DEDUP_FORMAT) json.writeString(DEDUP_V4);
             if (snapshot.trigger().isPresent()) json.writeString(TRIGGER_METADATA);
             json.writeString(CAPTURE_CONSISTENCY);
             json.writeEndArray();
+            if (format == DEDUP_FORMAT && dedup != null) {
+                json.writeStringProperty("chunker", dedup.kind() == ZstdMode.DedupKind.CDC ? "cdc" : "fixed");
+                json.writeStringProperty("hashAlgorithm", dedup.hashAlgorithm().displayName());
+                if (dedup.kind() == ZstdMode.DedupKind.FIXED_CHUNKS) {
+                    json.writeNumberProperty("chunkSize", dedup.chunkSize());
+                } else {
+                    json.writeNumberProperty("minChunkSize", dedup.minChunkSize());
+                    json.writeNumberProperty("avgChunkSize", dedup.avgChunkSize());
+                    json.writeNumberProperty("maxChunkSize", dedup.maxChunkSize());
+                }
+                json.writeBooleanProperty("deduplication", dedup.deduplication());
+                json.writeBooleanProperty("independentManifest", dedup.independentManifest());
+                if (dedup.isolatedPool()) json.writeBooleanProperty("isolatedPool", true);
+                json.writeStringProperty("layout", dedup.layout().name());
+            }
             if (snapshot.trigger().isPresent()) writeTrigger(json, snapshot.trigger().orElseThrow());
         });
     }
@@ -77,29 +111,79 @@ final class Manifest {
     }
 
     static Snapshot readHeader(InputStream in, UUID id, long format) throws IOException {
+        return readParsedHeader(in, id, format).snapshot();
+    }
+
+    static ParsedHeader readParsedHeader(InputStream in, UUID id, long format) throws IOException {
         var fields = readLine(in);
         if (fields == null || !"zstd".equals(fields.remove("backend")) ||
             !Long.valueOf(format).equals(fields.remove("format")) || !id.toString().equals(fields.remove("id")))
             throw new IOException("unsupported manifest header");
         var features = fields.remove("requiredFeatures");
         if (!(features instanceof List<?> declared) || declared.size() != new java.util.HashSet<>(declared).size() ||
-            !Set.of(FIXED_CHUNKS, TRIGGER_METADATA, CAPTURE_CONSISTENCY).containsAll(declared))
+            !Set.of(FIXED_CHUNKS, DEDUP_V4, TRIGGER_METADATA, CAPTURE_CONSISTENCY).containsAll(declared))
             throw new IOException("unsupported manifest feature");
         boolean fixed = declared.contains(FIXED_CHUNKS);
+        boolean dedupV4 = declared.contains(DEDUP_V4);
         boolean tagged = declared.contains(TRIGGER_METADATA);
         boolean consistency = declared.contains(CAPTURE_CONSISTENCY);
         if (fixed != (format == CHUNK_FORMAT)) throw new IOException("unsupported manifest feature");
+        if (dedupV4 != (format == DEDUP_FORMAT)) throw new IOException("unsupported manifest feature");
         try {
+            DedupHeader dedup = null;
+            if (dedupV4) {
+                String chunker = string(fields.remove("chunker"));
+                ZstdMode.DedupKind kind = switch (chunker) {
+                    case "fixed" -> ZstdMode.DedupKind.FIXED_CHUNKS;
+                    case "cdc" -> ZstdMode.DedupKind.CDC;
+                    default -> throw new IOException("unknown dedup chunker: " + chunker);
+                };
+                var hashAlg = ZstdMode.HashAlgorithm.parse(string(fields.remove("hashAlgorithm")));
+                int chunkSize;
+                int minSize;
+                int avgSize;
+                int maxSize;
+                if (kind == ZstdMode.DedupKind.FIXED_CHUNKS) {
+                    chunkSize = intField(fields.remove("chunkSize"));
+                    minSize = chunkSize;
+                    avgSize = chunkSize;
+                    maxSize = chunkSize;
+                } else {
+                    minSize = intField(fields.remove("minChunkSize"));
+                    avgSize = intField(fields.remove("avgChunkSize"));
+                    maxSize = intField(fields.remove("maxChunkSize"));
+                    if (minSize > avgSize || avgSize > maxSize) throw new IOException("invalid CDC chunk size order");
+                    chunkSize = avgSize;
+                }
+                boolean deduplication = boolField(fields.remove("deduplication"));
+                boolean independent = boolField(fields.remove("independentManifest"));
+                Object isolatedRaw = fields.remove("isolatedPool");
+                boolean isolatedPool = isolatedRaw != null && boolField(isolatedRaw);
+                Snapshot.Layout layout = Snapshot.Layout.valueOf(string(fields.remove("layout")));
+                dedup = new DedupHeader(kind, hashAlg, chunkSize, minSize, avgSize, maxSize,
+                    deduplication, independent, layout, isolatedPool);
+            }
             Optional<Snapshot.Trigger> trigger = tagged
                 ? Optional.of(readTrigger(fields)) : Optional.empty();
             var mode = consistency ? Consistency.parse(string(fields.remove("consistency"))) : Consistency.STRICT;
             var snapshot = new Snapshot(id, Instant.parse(string(fields.remove("createdAt"))),
                 string(fields.remove("source")), mode, trigger);
             if (!fields.isEmpty()) throw new IOException("unknown manifest header fields");
-            return snapshot;
+            return new ParsedHeader(snapshot, dedup);
         } catch (RuntimeException e) {
             throw new IOException("invalid snapshot metadata", e);
         }
+    }
+
+    private static int intField(Object value) throws IOException {
+        if (value instanceof Long l && l >= ZstdMode.MIN_CHUNK_BYTES && l <= ZstdMode.MAX_CHUNK_BYTES)
+            return l.intValue();
+        throw new IOException("invalid dedup chunk size field");
+    }
+
+    private static boolean boolField(Object value) throws IOException {
+        if (value instanceof Boolean b) return b;
+        throw new IOException("expected manifest boolean");
     }
 
     private static Snapshot.Trigger readTrigger(Map<String, Object> fields) throws IOException {
@@ -193,6 +277,8 @@ final class Manifest {
                 if (valueToken == null) throw new IOException("unterminated manifest value");
                 var value = switch (valueToken) {
                     case VALUE_STRING -> json.getString();
+                    case VALUE_TRUE -> Boolean.TRUE;
+                    case VALUE_FALSE -> Boolean.FALSE;
                     case VALUE_NUMBER_INT -> {
                         if (json.getString().startsWith("-")) throw new IOException("negative manifest integer");
                         yield json.getLongValue();

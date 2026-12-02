@@ -30,3 +30,24 @@ tasks.jar {
     // DoubleClickLauncher 会递归收集它们一并加载，因此无需在此重复打平（可省约 3-4MB）。
     from(rootProject.file("LICENSE")) { into("META-INF") }
 }
+
+tasks.compileJava {
+    source(rootProject.file("platforms/minecraft/src/main/java/io/github/zct_studio/barusikozako/internal/CheckedYaml.java"))
+}
+
+val configFixture = sourceSets.create("configFixture") {
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += sourceSets.main.get().output
+}
+configurations.named(configFixture.implementationConfigurationName) {
+    extendsFrom(configurations.implementation.get(), configurations.api.get())
+}
+
+val configChecks = tasks.register<JavaExec>("configChecks") {
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    description = "Verifies Standalone configuration migrations and failure atomicity."
+    classpath = configFixture.runtimeClasspath
+    mainClass.set("io.github.zct_studio.barusikozako.standalone.ConfigChecks")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
+}
+tasks.named("check") { dependsOn(configChecks) }

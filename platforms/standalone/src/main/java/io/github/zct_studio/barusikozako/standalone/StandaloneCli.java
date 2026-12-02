@@ -149,15 +149,33 @@ public final class StandaloneCli {
                 case "differential" -> Workstation.BackupMode.DIFFERENTIAL;
                 case "rebuild" -> Workstation.BackupMode.REBUILD;
                 case "fixed-chunks" -> Workstation.BackupMode.FIXED_CHUNKS;
+                case "cdc" -> Workstation.BackupMode.CDC;
+                case "full_fixed-chunks" -> Workstation.BackupMode.FULL_FIXED_CHUNKS;
+                case "incremental_fixed-chunks" -> Workstation.BackupMode.INCREMENTAL_FIXED_CHUNKS;
+                case "differential_fixed-chunks" -> Workstation.BackupMode.DIFFERENTIAL_FIXED_CHUNKS;
+                case "full_cdc" -> Workstation.BackupMode.FULL_CDC;
+                case "incremental_cdc" -> Workstation.BackupMode.INCREMENTAL_CDC;
+                case "differential_cdc" -> Workstation.BackupMode.DIFFERENTIAL_CDC;
                 default -> throw new UsageException("Unknown backup mode: " + args.get(0));
             };
             i = 1;
         }
-        if (i < args.size() && args.get(i).equals("note")) {
-            note = String.join(" ", args.subList(i + 1, args.size()));
-        } else if (mode == Workstation.BackupMode.DIFFERENTIAL || mode == Workstation.BackupMode.REBUILD) {
-            if (i >= args.size()) throw new UsageException("Backup mode " + args.get(0) + " requires a baseline snapshot");
-            baseline = workstation.select(List.of(args.get(i))).id();
+        var rest = args.subList(i, args.size());
+        int notePos = rest.indexOf("note");
+        List<String> baselineArgs = notePos >= 0 ? rest.subList(0, notePos) : rest;
+        if (notePos >= 0) {
+            note = String.join(" ", rest.subList(notePos + 1, rest.size()));
+        }
+        if (mode == Workstation.BackupMode.REBUILD) {
+            if (baselineArgs.isEmpty())
+                throw new UsageException("Backup mode " + args.get(0) + " requires a baseline snapshot");
+            baseline = workstation.select(baselineArgs).id();
+        } else if (mode == Workstation.BackupMode.DIFFERENTIAL
+                || mode == Workstation.BackupMode.DIFFERENTIAL_FIXED_CHUNKS
+                || mode == Workstation.BackupMode.DIFFERENTIAL_CDC) {
+            if (!baselineArgs.isEmpty()) baseline = workstation.select(baselineArgs).id();
+        } else if (!baselineArgs.isEmpty()) {
+            throw new UsageException("Unexpected backup argument: " + baselineArgs.get(0));
         }
         var snapshot = workstation.backup(mode, note, baseline, progress);
         out.println();
@@ -284,8 +302,9 @@ public final class StandaloneCli {
               status                           查看备份服务状态
               version                          查看版本
               backup [note <文本>]              按配置模式备份
-              backup full|incremental|fixed-chunks
-              backup differential|rebuild <快照>
+              backup full|incremental|differential|fixed-chunks|cdc
+              backup <full|incremental|differential>_<fixed-chunks|cdc> [基线快照]
+              backup rebuild <快照>
               list                             列出快照
               detail <时间|fromuuid <uuid>|fullname <名称>>
               verify  <时间|fromuuid <uuid>|fullname <名称>>

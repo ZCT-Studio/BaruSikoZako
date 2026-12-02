@@ -5,6 +5,10 @@ plugins {
     id("barusikozako.java17-library")
 }
 
+tasks.compileJava {
+    source(rootProject.file("platforms/minecraft/src/main/java/io/github/zct_studio/barusikozako/internal/CheckedYaml.java"))
+}
+
 val bundledBackend = configurations.create("bundledBackend") {
     isCanBeConsumed = false
 }
@@ -141,6 +145,7 @@ PublishProductJar.register(project, "publishApiProduct", "api", "barusikozako_ap
 val captureFixture = sourceSets.create("captureFixture")
 dependencies {
     add(captureFixture.implementationConfigurationName, sourceSets.main.get().output)
+    add(captureFixture.runtimeOnlyConfigurationName, libs.snakeyaml)
 }
 val checkCaptureSignals = tasks.register<JavaExec>("checkCaptureSignals") {
     group = LifecycleBasePlugin.VERIFICATION_GROUP
@@ -148,4 +153,10 @@ val checkCaptureSignals = tasks.register<JavaExec>("checkCaptureSignals") {
     mainClass.set("io.github.zct_studio.barusikozako.agent.instrument.CaptureSignalsChecks")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
 }
-tasks.check { dependsOn(checkCaptureSignals) }
+val checkBackendConfig = tasks.register<JavaExec>("checkBackendConfig") {
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    classpath = captureFixture.runtimeClasspath
+    mainClass.set("io.github.zct_studio.barusikozako.agent.AgentConfigChecks")
+    javaLauncher.set(checkCaptureSignals.flatMap { it.javaLauncher })
+}
+tasks.check { dependsOn(checkCaptureSignals, checkBackendConfig) }

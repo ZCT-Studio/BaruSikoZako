@@ -165,7 +165,11 @@ public final class AgentRuntime {
             backend = BACKENDS.get(keyword);
         }
         if (backend == null) throw new IOException("Backend is not installed: " + keyword);
-        return backend.configure(AgentBackendConfig.load(keyword, backend.defaults()));
+        try {
+            return AgentBackendConfig.load(keyword, backend.defaults(), backend::migrate, backend::configure);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid backend configuration for " + keyword + ": " + invalid.getMessage(), invalid);
+        }
     }
 
     private static synchronized List<BackupLifecycleHook> extensions() {

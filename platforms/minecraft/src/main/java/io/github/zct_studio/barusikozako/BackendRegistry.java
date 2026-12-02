@@ -25,8 +25,27 @@ final class BackendRegistry {
     static BackendProvider.Settings configure(String keyword, boolean create) throws IOException {
         var provider = registered().get(keyword);
         if (provider == null) throw new IOException("Backend is not installed: " + keyword);
-        var folder = LoaderBridge.configDirectory().resolve("barusikozako");
-        return provider.configure(YamlSettings.load(folder.resolve(keyword + ".yml"), provider.defaults(), create, Map::of));
+        var file = LoaderBridge.configDirectory().resolve("barusikozako").resolve(keyword + ".yml");
+        synchronized (YamlSettings.class) {
+            var defaults = provider.defaults();
+            var loaded = YamlSettings.load(file, defaults, create, Map::of);
+            try {
+                var migrated = provider.migrate(loaded);
+                var values = new LinkedHashMap<>(defaults);
+                values.putAll(migrated);
+                var settings = provider.configure(Map.copyOf(values));
+                if (create && java.nio.file.Files.isRegularFile(file)) {
+                    if (!migrated.equals(loaded)) {
+                        YamlSettings.migrate(file, YamlSettings.readText(file), loaded, values, YamlSettings.UNITS_HEADER);
+                    } else {
+                        YamlSettings.rewriteLegacyQuoted(file, defaults, migrated, YamlSettings.UNITS_HEADER);
+                    }
+                }
+                return settings;
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Invalid backend configuration for " + keyword + ": " + invalid.getMessage(), invalid);
+            }
+        }
     }
 
     private static final class Registered {

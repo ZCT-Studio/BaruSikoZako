@@ -45,13 +45,19 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
     static final String MANIFEST = "manifest.jsonl";
     static final String CHUNK_INDEX = "chunks.idx";
     static final String CHUNK_STAGE = "chunk.tmp";
-    /** 发布后写入的展示统计，旧快照没有该文件 */
+    /** 可选展示统计，旧快照可以没有该文件。 */
     static final String STATS = "stats";
     private static final String COMMIT = "commit";
+    private static final String STATS_HEADER = "BaruSikoZako zstd stats 1\n";
+    private static final int ROLLBACK_REFERENCE_LIMIT = 65_536;
+    private static final int DEDUP_STATS_RESERVE =
+        ("elapsedMillis=" + Long.MAX_VALUE + "\nlogicalBytes=" + Long.MAX_VALUE + "\n").length();
     private static final String COMMIT_FORMAT = "BaruSikoZako zstd development " + Manifest.FORMAT;
     private static final String CHUNK_COMMIT = "BaruSikoZako zstd development " + Manifest.CHUNK_FORMAT;
     private static final long DELTA_FORMAT = 3;
     private static final String DELTA_COMMIT = "BaruSikoZako zstd development 3";
+    private static final String DEDUP_COMMIT = "BaruSikoZako zstd development " + Manifest.DEDUP_FORMAT;
+    private static final String ZERO_DIGEST = "0".repeat(64);
     private static final String PENDING_PREFIX = ".pending-";
     private static final String DELETED_PREFIX = ".deleted-";
     private static final String UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -63,23 +69,26 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
     private final FileLock lock;
     private final DirectoryPersistence directoryPersistence;
     private final Compression compression;
-    private final WriteMode writeMode;
+    private final ZstdMode.ModeSpec mode;
     private final UUID baseline;
-    private final Rollover rollover;
+    private final ZstdMode.PolicySet policies;
+    private final boolean legacyFixedChunks;
     private boolean busy;
     private boolean closed;
 
     private ZstdRepository(Path root, FileChannel lockChannel, FileLock lock, DirectoryPersistence directoryPersistence,
-                           Compression compression, WriteMode writeMode, UUID baseline, Rollover rollover)
+                           Compression compression, ZstdMode.ModeSpec mode, UUID baseline,
+                           ZstdMode.PolicySet policies, boolean legacyFixedChunks)
         throws IOException {
         this.root = root;
         this.lockChannel = lockChannel;
         this.lock = lock;
         this.directoryPersistence = directoryPersistence;
         this.compression = compression;
-        this.writeMode = writeMode;
+        this.mode = mode;
         this.baseline = baseline;
-        this.rollover = rollover;
+        this.policies = policies;
+        this.legacyFixedChunks = legacyFixedChunks;
         snapshots = root.resolve("snapshots");
         Files.createDirectories(snapshots);
         ordinaryDirectory(snapshots);
@@ -113,8 +122,32 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
     public static ZstdRepository open(Path location, DirectoryPersistence directoryPersistence, Compression compression,
                                       WriteMode writeMode, UUID baseline, Rollover rollover) throws IOException {
         java.util.Objects.requireNonNull(rollover);
+        java.util.Objects.requireNonNull(writeMode);
         if ((writeMode == WriteMode.DIFFERENTIAL) != (baseline != null))
             throw new IllegalArgumentException("a full baseline UUID is required only for differential mode");
+        var policies = new ZstdMode.PolicySet(
+            ZstdMode.FullPolicy.DEFAULT,
+            new ZstdMode.IncrementalPolicy(0, rollover.maxIncrementals(), rollover.fullThresholdPercent(), rollover.fullIntervalSeconds()),
+            new ZstdMode.DifferentialPolicy(0, 8, 80, 0, baseline),
+            ZstdMode.DedupPolicy.DEFAULT_FIXED,
+            ZstdMode.DedupPolicy.DEFAULT_CDC);
+        return openInternal(location, directoryPersistence, compression,
+            ZstdMode.ModeSpec.fromLegacyWriteMode(writeMode), baseline, policies,
+            writeMode == WriteMode.EXPERIMENTAL_FIXED_CHUNKS);
+    }
+
+    public static ZstdRepository open(Path location, DirectoryPersistence directoryPersistence, Compression compression,
+                                      ZstdMode.ModeSpec mode, UUID baseline, ZstdMode.PolicySet policies) throws IOException {
+        java.util.Objects.requireNonNull(mode);
+        java.util.Objects.requireNonNull(policies);
+        if (!mode.isDifferential() && baseline != null)
+            throw new IllegalArgumentException("a baseline UUID is only allowed for differential modes");
+        return openInternal(location, directoryPersistence, compression, mode, baseline, policies, false);
+    }
+
+    private static ZstdRepository openInternal(Path location, DirectoryPersistence directoryPersistence,
+                                               Compression compression, ZstdMode.ModeSpec mode, UUID baseline,
+                                               ZstdMode.PolicySet policies, boolean legacyFixedChunks) throws IOException {
         var root = location.toRealPath();
         var channel = FileChannel.open(root.resolve(".lock"), StandardOpenOption.CREATE,
             StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
@@ -122,7 +155,7 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
             var lock = channel.tryLock();
             if (lock == null) throw new IOException("repository is already locked");
             return new ZstdRepository(root, channel, lock, java.util.Objects.requireNonNull(directoryPersistence),
-                java.util.Objects.requireNonNull(compression), java.util.Objects.requireNonNull(writeMode), baseline, rollover);
+                java.util.Objects.requireNonNull(compression), mode, baseline, policies, legacyFixedChunks);
         } catch (OverlappingFileLockException e) {
             var failure = new IOException("repository is already locked", e);
             closeAfterFailure(channel, failure);
@@ -185,26 +218,41 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
         OutputStream manifest = null;
         try {
             migrateSnapshotDirectories(limits.checkpoint());
-            boolean delta = writeMode == WriteMode.INCREMENTAL || writeMode == WriteMode.DIFFERENTIAL;
-            Snapshot base = delta ? selectBase(snapshot, limits.checkpoint()) : null;
-            List<Point> chain = base == null ? List.of() : checkedChain(base.id(), limits.checkpoint());
-            if (writeMode == WriteMode.INCREMENTAL) {
-                var reason = rolloverReason(chain, snapshot, limits.checkpoint());
-                if (reason != null) {
-                    System.getLogger(ZstdRepository.class.getName()).log(System.Logger.Level.INFO,
-                        "Incremental backup {0} is writing an independent full checkpoint ({1})", snapshot.id(), reason);
-                    base = null;
+            boolean delta = mode.isDelta();
+            Snapshot base = null;
+            List<Point> chain = List.of();
+            if (delta) {
+                base = selectBase(snapshot, limits.checkpoint());
+                chain = base == null ? List.of() : checkedChain(base.id(), limits.checkpoint());
+                if (mode.isIncremental()) {
+                    var reason = rolloverReason(chain, snapshot, limits.checkpoint());
+                    if (reason != null) {
+                        System.getLogger(ZstdRepository.class.getName()).log(System.Logger.Level.INFO,
+                            "Incremental backup {0} is writing an independent full checkpoint ({1})", snapshot.id(), reason);
+                        base = null;
+                    }
+                } else if (mode.isDifferential() && baseline == null) {
+                    var reason = differentialRolloverReason(chain, snapshot, limits.checkpoint());
+                    if (reason != null) {
+                        System.getLogger(ZstdRepository.class.getName()).log(System.Logger.Level.INFO,
+                            "Differential backup {0} is writing an independent full checkpoint ({1})", snapshot.id(), reason);
+                        base = null;
+                    }
                 }
             }
             Commit baseRecord = null;
             java.util.Map<List<String>, Item> baseCatalog = null;
             var stored = new LimitedInputStream.Budget(limits.archiveBytes());
             var expanded = new LimitedInputStream.Budget(limits.archiveBytes());
+            ZstdMode.DedupPolicy dedupPolicy = mode.isDedup() ? policies.dedup(mode.dedup()) : null;
+            boolean needBaseCatalog = base != null && (dedupPolicy == null || !dedupPolicy.independentManifest());
             if (base != null) {
                 baseRecord = chain.get(0).commit();
-                try (var reader = openReader(chain, 0, new ZstdOverlay.MemoryBudget(),
-                    limits.checkpoint(), stored, expanded)) {
-                    baseCatalog = ZstdOverlay.verifiedCatalog(reader, limits);
+                if (needBaseCatalog) {
+                    try (var reader = openReader(chain, 0, new ZstdOverlay.MemoryBudget(),
+                        limits.checkpoint(), stored, expanded)) {
+                        baseCatalog = ZstdOverlay.verifiedCatalog(reader, limits);
+                    }
                 }
             }
             var destination = snapshots.resolve(directoryName(snapshot));
@@ -213,11 +261,40 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
                 !Files.notExists(root.resolve(DELETED_PREFIX + snapshot.id()), LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("snapshot identity is already used or pending removal");
             staged = Files.createTempDirectory(root, PENDING_PREFIX + operationId + "-");
-            if (writeMode == WriteMode.EXPERIMENTAL_FIXED_CHUNKS) {
+            if (legacyFixedChunks) {
                 var stage = staged;
                 return ZstdChunks.writer(root, stage, snapshot, compression.level(), directoryPersistence,
-                    (catalog, index, gate) -> publish(stage, destination, snapshot.id(), operationId, CHUNK_COMMIT,
-                        catalog, index, gate), () -> discard(stage), this::release);
+                    (catalog, index, newBlockBytes, gate) -> {
+                        publish(stage, destination, snapshot.id(), operationId, CHUNK_COMMIT, catalog, index, gate);
+                        recordDedupAddedBytes(destination, snapshot.id(), newBlockBytes);
+                    }, () -> discard(stage), this::release);
+            }
+            if (dedupPolicy != null) {
+                var stage = staged;
+                Snapshot.Layout actualLayout = (base == null && mode.isDelta())
+                    ? mode.rolledOverLayout() : mode.layout();
+                if (base == null || dedupPolicy.independentManifest()) {
+                    DeltaLink link = base == null ? null : new DeltaLink(base.id(), baseRecord.identity(),
+                        ZERO_DIGEST, ZERO_DIGEST, mode.isDifferential(), true);
+                    return ZstdChunks.writerV4(root, stage, snapshot, compression.level(), dedupPolicy, actualLayout,
+                        directoryPersistence, (catalog, index, newBlockBytes, gate) ->
+                            publishDedup(stage, destination, snapshot.id(), operationId, catalog, index, link,
+                                newBlockBytes, dedupPolicy, limits.checkpoint(), gate),
+                        () -> discard(stage), this::rollbackLiveBlocks, this::release);
+                }
+                UUID baseId = base.id();
+                String baseHash = baseRecord.identity();
+                var linkHolder = new DeltaLink[1];
+                var chunkWriter = ZstdChunks.writerV4(root, stage, snapshot, compression.level(), dedupPolicy, actualLayout,
+                    directoryPersistence, (catalog, index, newBlockBytes, gate) ->
+                        publishDedup(stage, destination, snapshot.id(), operationId, catalog, index, linkHolder[0],
+                            newBlockBytes, dedupPolicy, limits.checkpoint(), gate),
+                    () -> discard(stage), this::rollbackLiveBlocks, this::release);
+                return new ZstdOverlay.Writer(stage, chunkWriter, baseCatalog, limits.checkpoint(),
+                    (inherited, removed, gate) -> {
+                        linkHolder[0] = new DeltaLink(baseId, baseHash, inherited, removed, mode.isDifferential(), false);
+                        chunkWriter.commit(gate);
+                    });
             }
             var archiveHash = sha256();
             var manifestHash = sha256();
@@ -236,7 +313,7 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
             String baseHash = baseRecord.identity();
             return new ZstdOverlay.Writer(staged, writer, baseCatalog, limits.checkpoint(), (inherited, removed, gate) -> {
                 writer.maximumStored = stored.remaining();
-                writer.link = new DeltaLink(baseId, baseHash, inherited, removed, writeMode == WriteMode.DIFFERENTIAL);
+                writer.link = new DeltaLink(baseId, baseHash, inherited, removed, mode.isDifferential(), false);
                 writer.commit(gate);
             });
         } catch (IOException | RuntimeException | LinkageError e) {
@@ -272,30 +349,120 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
         }
     }
 
+    private long effectiveFullIntervalSeconds(long traditionalSeconds) {
+        long dedupSeconds = mode.isDedup() ? policies.dedup(mode.dedup()).fullIntervalSeconds() : 0;
+        if (traditionalSeconds <= 0) return dedupSeconds;
+        if (dedupSeconds <= 0) return traditionalSeconds;
+        return Math.min(traditionalSeconds, dedupSeconds);
+    }
+
     private String rolloverReason(List<Point> chain, Snapshot current, CommitGate checkpoint) throws IOException {
         if (chain.isEmpty()) return "no baseline";
         if (chain.size() > ZstdOverlay.MAX_DEPTH) return "maximum chain depth";
-        if (rollover.maxIncrementals() > 0 && chain.size() > rollover.maxIncrementals()) return "incremental count";
+        var inc = policies.incremental();
+        if (inc.maxIncrementals() > 0 && chain.size() > inc.maxIncrementals()) return "incremental count";
         var full = chain.get(chain.size() - 1);
-        if (full.commit().format() != Manifest.FORMAT) return "baseline is not an independent tar.zst";
-        if (rollover.fullIntervalSeconds() > 0) {
+        if (!mode.isDedup() && full.commit().format() != Manifest.FORMAT) return "baseline is not an independent tar.zst";
+        if (mode.isDedup() && full.commit().link() != null) return "baseline is not an independent full backup";
+        long intervalSeconds = effectiveFullIntervalSeconds(inc.fullIntervalSeconds());
+        if (intervalSeconds > 0) {
             var previous = readMetadata(full.folder(), full.id(), full.commit(), 128L << 20, checkpoint);
             if (java.time.Duration.between(previous.createdAt(), current.createdAt()).getSeconds()
-                >= rollover.fullIntervalSeconds()) return "full checkpoint interval";
+                >= intervalSeconds) return "full checkpoint interval";
         }
-        if (rollover.fullThresholdPercent() > 0 && chain.size() > 1) {
-            var fullBytes = archiveSize(full);
-            // 乘法之前先除以避免溢出，四舍五入为整个字节
-            var percent = rollover.fullThresholdPercent();
-            long remaining = (fullBytes / 100) * percent + ((fullBytes % 100) * percent + 99) / 100;
-            for (int i = 0; i < chain.size() - 1; i++) {
-                checkpoint.enter();
-                var bytes = archiveSize(chain.get(i));
-                if (bytes >= remaining) return "cumulative compressed incrementals";
-                remaining -= bytes;
+        if (inc.fullThresholdPercent() > 0 && chain.size() > 1) {
+            var fullBytes = snapshotStoredBytes(full, checkpoint);
+            if (fullBytes > 0) {
+                // 乘法之前先除以避免溢出，四舍五入为整个字节
+                var percent = inc.fullThresholdPercent();
+                long remaining = (fullBytes / 100) * percent + ((fullBytes % 100) * percent + 99) / 100;
+                for (int i = 0; i < chain.size() - 1; i++) {
+                    checkpoint.enter();
+                    var bytes = snapshotStoredBytes(chain.get(i), checkpoint);
+                    if (bytes >= remaining) return "cumulative compressed incrementals";
+                    remaining -= bytes;
+                }
             }
         }
         return null;
+    }
+
+    private String differentialRolloverReason(List<Point> chain, Snapshot current, CommitGate checkpoint) throws IOException {
+        if (chain.isEmpty()) return "no full baseline";
+        var full = chain.get(0);
+        if (full.commit().link() != null) return "baseline is not an independent full backup";
+        if (!mode.isDedup() && full.commit().format() != Manifest.FORMAT) return "baseline is not an independent tar.zst";
+        var diff = policies.differential();
+        long intervalSeconds = effectiveFullIntervalSeconds(diff.fullIntervalSeconds());
+        if (intervalSeconds > 0) {
+            var previous = readMetadata(full.folder(), full.id(), full.commit(), 128L << 20, checkpoint);
+            if (java.time.Duration.between(previous.createdAt(), current.createdAt()).getSeconds()
+                >= intervalSeconds) return "full checkpoint interval";
+        }
+        int diffCount = 0;
+        Point latestDiff = null;
+        Snapshot latestDiffMeta = null;
+        try (var folders = Files.newDirectoryStream(snapshots)) {
+            for (var path : folders) {
+                checkpoint.enter();
+                UUID id = snapshotDirectoryId(path);
+                var folder = ordinaryDirectory(path);
+                var record = readCommit(folder, id);
+                if (record.link() != null && record.link().differential() && record.link().baseline().equals(full.id())) {
+                    diffCount++;
+                    var meta = readMetadata(folder, id, record, 128L << 20, checkpoint);
+                    if (latestDiffMeta == null || meta.createdAt().isAfter(latestDiffMeta.createdAt()) ||
+                        meta.createdAt().equals(latestDiffMeta.createdAt()) && meta.id().compareTo(latestDiffMeta.id()) > 0) {
+                        latestDiffMeta = meta;
+                        latestDiff = new Point(id, folder, record);
+                    }
+                }
+            }
+        } catch (java.nio.file.DirectoryIteratorException failure) {
+            throw failure.getCause();
+        }
+        if (diff.maxDifferentials() > 0 && diffCount >= diff.maxDifferentials()) return "differential count";
+        if (diff.fullThresholdPercent() > 0 && latestDiff != null) {
+            long fullBytes = snapshotStoredBytes(full, checkpoint);
+            if (fullBytes > 0) {
+                int percent = diff.fullThresholdPercent();
+                long threshold = (fullBytes / 100) * percent + ((fullBytes % 100) * percent + 99) / 100;
+                if (snapshotStoredBytes(latestDiff, checkpoint) >= threshold) return "differential size threshold";
+            }
+        }
+        return null;
+    }
+
+    private void checkStorageLimit(ZstdMode.DedupPolicy policy, Path staged, UUID stagedId,
+                                   String stagedManifestHash, String stagedIndexHash,
+                                   CommitGate checkpoint) throws IOException {
+        long limit = policy.storageLimitBytes();
+        if (limit <= 0) return;
+        long total = totalRepositoryBytes(staged, checkpoint);
+        if (total <= limit) return;
+        if (policy.cleanUnreferenced()) {
+            sweepUnreferencedInternal(1_000_000, 128L << 20, policies.fixedChunks().cleanUnreferenced(),
+                policies.cdc().cleanUnreferenced(), staged, stagedId, stagedManifestHash, stagedIndexHash, checkpoint);
+            total = totalRepositoryBytes(staged, checkpoint);
+        }
+        if (total > limit) throw new IOException("Repository storage limit exceeded (" + total + " > " + limit + ")");
+    }
+
+    private long totalRepositoryBytes(Path staged, CommitGate checkpoint) throws IOException {
+        long total = ZstdChunks.directoryBytes(snapshots, checkpoint);
+        total = Math.addExact(total, ZstdChunks.directoryBytes(root.resolve(ZstdChunks.OBJECTS), checkpoint));
+        total = Math.addExact(total, ZstdChunks.directoryBytes(root.resolve(ZstdChunks.OBJECTS_V4), checkpoint));
+        if (staged != null)
+            total = Math.addExact(total, ZstdChunks.directoryBytes(staged, checkpoint, staged.resolve(ZstdChunks.ROLLBACK_LOG)));
+        return total;
+    }
+
+    private static long snapshotStoredBytes(Point point, CommitGate checkpoint) throws IOException {
+        if (point.commit().format() == Manifest.FORMAT || point.commit().format() == DELTA_FORMAT)
+            return archiveSize(point);
+        var statsBytes = readArchiveBytesFromStats(point.folder());
+        if (statsBytes.isPresent()) return statsBytes.getAsLong();
+        return ZstdChunks.directoryBytes(point.folder(), checkpoint);
     }
 
     private static long archiveSize(Point point) throws IOException {
@@ -306,21 +473,33 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
     }
 
     private Snapshot selectBase(Snapshot current, CommitGate checkpoint) throws IOException {
-        if (writeMode == WriteMode.DIFFERENTIAL) {
-            var folder = snapshotDirectory(baseline, checkpoint);
-            var record = readCommit(folder, baseline);
-            if (record.format() != Manifest.FORMAT) throw new IOException("differential baseline must be a full tar.zst");
-            var base = readMetadata(folder, baseline, record, 128L << 20, checkpoint);
-            if (!base.source().equals(current.source())) throw new IOException("baseline belongs to a different source");
-            return base;
+        if (mode.isDifferential()) {
+            if (baseline != null) {
+                var folder = snapshotDirectory(baseline, checkpoint);
+                var record = readCommit(folder, baseline);
+                if (record.link() != null) throw new IOException("differential baseline must be a full backup");
+                if (!mode.isDedup() && record.format() != Manifest.FORMAT)
+                    throw new IOException("differential baseline must be a full tar.zst");
+                var base = readMetadata(folder, baseline, record, 128L << 20, checkpoint);
+                if (!base.source().equals(current.source())) throw new IOException("baseline belongs to a different source");
+                return base;
+            }
+            return selectLatest(current, true, checkpoint);
         }
+        return selectLatest(current, false, checkpoint);
+    }
+
+    private Snapshot selectLatest(Snapshot current, boolean fullOnly, CommitGate checkpoint) throws IOException {
         Snapshot latest = null;
         try (var folders = Files.newDirectoryStream(snapshots)) {
             for (var path : folders) {
                 checkpoint.enter();
                 UUID id = snapshotDirectoryId(path);
                 var folder = ordinaryDirectory(path);
-                var candidate = readMetadata(folder, id, readCommit(folder, id), 128L << 20, checkpoint);
+                var record = readCommit(folder, id);
+                if (fullOnly && record.link() != null) continue;
+                if (fullOnly && !mode.isDedup() && record.format() != Manifest.FORMAT) continue;
+                var candidate = readMetadata(folder, id, record, 128L << 20, checkpoint);
                 if (!candidate.source().equals(current.source())) continue;
                 if (latest == null || candidate.createdAt().isAfter(latest.createdAt()) ||
                     candidate.createdAt().equals(latest.createdAt()) && candidate.id().compareTo(latest.id()) > 0)
@@ -332,26 +511,35 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
         return latest;
     }
 
+    private static long manifestFormat(long commitFormat) {
+        return commitFormat == DELTA_FORMAT ? Manifest.FORMAT : commitFormat;
+    }
+
     private static Snapshot readMetadata(Path folder, UUID id, Commit record, long budget, CommitGate checkpoint)
         throws IOException {
+        return readParsedMetadata(folder, id, record, budget, checkpoint).snapshot();
+    }
+
+    private static Manifest.ParsedHeader readParsedMetadata(Path folder, UUID id, Commit record, long budget,
+                                                            CommitGate checkpoint) throws IOException {
         try (var manifest = new DigestInputStream(new LimitedInputStream(
             new BufferedInputStream(openFile(folder.resolve(MANIFEST))), budget), sha256())) {
-            var metadata = Manifest.readHeader(manifest, id, record.format() == DELTA_FORMAT ? Manifest.FORMAT : record.format());
+            var parsed = Manifest.readParsedHeader(manifest, id, manifestFormat(record.format()));
             byte[] buffer = new byte[64 * 1024];
             while (manifest.read(buffer) != -1) checkpoint.enter();
             if (!record.manifestHash().equals(hex(manifest.getMessageDigest())))
                 throw new IOException("snapshot manifest differs from its commit");
             String name = folder.getFileName().toString();
-            if (!canonicalId(name) && !name.equals(directoryName(metadata)))
+            if (!canonicalId(name) && !name.equals(directoryName(parsed.snapshot())))
                 throw new IOException("snapshot directory time differs from its manifest");
-            return metadata;
+            return parsed;
         }
     }
 
     /** 编写一个单独识别、验证的完整点，而不改变原始点或其后代 */
     public void rebuild(UUID source, Snapshot independent, UUID operation, Preparation limits, CommitGate gate)
         throws IOException {
-        if (writeMode != WriteMode.FULL) throw new IOException("rebuild requires a full writer");
+        if (!mode.equals(ZstdMode.ModeSpec.FULL)) throw new IOException("rebuild requires a full writer");
         var chain = checkedChain(source, limits.checkpoint());
         var first = chain.get(0);
         var origin = readMetadata(first.folder(), first.id(), first.commit(), 128L << 20, limits.checkpoint());
@@ -411,10 +599,10 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
             var folder = snapshotDirectory(id, checkpoint);
             var record = readCommit(folder, id);
             if (pinned != null && !pinned.equals(record.identity())) throw new IOException("baseline commit identity differs");
-            if (fullRequired && record.format() != Manifest.FORMAT) throw new IOException("differential baseline is not full");
+            if (fullRequired && record.link() != null) throw new IOException("differential baseline is not full");
             if (record.link() != null || source != null) {
                 try (var manifest = new BufferedInputStream(openFile(folder.resolve(MANIFEST)))) {
-                    var header = Manifest.readHeader(manifest, id, record.format() == DELTA_FORMAT ? Manifest.FORMAT : record.format());
+                    var header = Manifest.readHeader(manifest, id, manifestFormat(record.format()));
                     if (source != null && !source.equals(header.source())) throw new IOException("baseline source differs");
                     source = header.source();
                 }
@@ -445,6 +633,20 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
         if (record.format() == Manifest.CHUNK_FORMAT)
             return ZstdChunks.reader(root, folder, point.id(), stored, expanded, record.manifestHash(),
                 record.archiveHash(), () -> {});
+        if (record.format() == Manifest.DEDUP_FORMAT) {
+            var payload = ZstdChunks.readerV4(root, folder, point.id(), stored, expanded, record.manifestHash(),
+                record.archiveHash(), () -> {});
+            if (record.link() == null || record.link().independent()) return payload;
+            Reader parent = null;
+            try {
+                parent = openReader(chain, offset + 1, memory, checkpoint, stored, expanded);
+                return ZstdOverlay.read(folder, record.link().inherited(), record.link().removed(), payload, parent, memory, checkpoint);
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                closeAfterFailure(parent, failure);
+                closeAfterFailure(payload, failure);
+                throw failure;
+            }
+        }
         var payload = openTar(point, stored, expanded);
         if (record.link() == null) return payload;
         Reader parent = null;
@@ -481,11 +683,12 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
 
     @Override
     public synchronized java.util.OptionalLong archiveBytes(UUID id) throws IOException {
+        if (closed) throw new IOException("repository is closed");
         var folder = snapshotDirectory(id, () -> {});
         var commit = readCommit(folder, id);
-        if (commit.format() != Manifest.FORMAT && commit.format() != DELTA_FORMAT)
-            return java.util.OptionalLong.empty();
-        return java.util.OptionalLong.of(archiveSize(new Point(id, folder, commit)));
+        if (commit.format() == Manifest.FORMAT || commit.format() == DELTA_FORMAT)
+            return java.util.OptionalLong.of(archiveSize(new Point(id, folder, commit)));
+        return readArchiveBytesFromStats(folder);
     }
 
     public synchronized boolean isCommitted(UUID snapshotId, UUID operationId) throws IOException {
@@ -544,12 +747,20 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
                 UUID id = UUID.fromString(entry.getKey());
                 Path folder = ordinaryDirectory(entry.getValue());
                 var record = readCommit(folder, id);
-                var metadata = readMetadata(folder, id, record, manifestBytes, () -> {});
-                var layout = record.link() == null ? Snapshot.Layout.FULL :
-                    record.link().differential() ? Snapshot.Layout.DIFFERENTIAL : Snapshot.Layout.INCREMENTAL;
+                var parsed = readParsedMetadata(folder, id, record, manifestBytes, () -> {});
+                var metadata = parsed.snapshot();
+                Snapshot.Layout layout;
+                if (record.format() == Manifest.DEDUP_FORMAT && parsed.dedup() != null) {
+                    layout = parsed.dedup().layout();
+                } else if (record.format() == Manifest.CHUNK_FORMAT) {
+                    layout = Snapshot.Layout.FIXED_CHUNKS;
+                } else {
+                    layout = record.link() == null ? Snapshot.Layout.FULL :
+                        record.link().differential() ? Snapshot.Layout.DIFFERENTIAL : Snapshot.Layout.INCREMENTAL;
+                }
                 var archiveBytes = record.format() == Manifest.FORMAT || record.format() == DELTA_FORMAT
                     ? java.util.OptionalLong.of(archiveSize(new Point(id, folder, record)))
-                    : java.util.OptionalLong.empty();
+                    : readArchiveBytesFromStats(folder);
                 page.add(new Snapshot(metadata.id(), metadata.createdAt(), metadata.source(), metadata.consistency(),
                     metadata.trigger(), readStats(folder, layout, archiveBytes)));
             }
@@ -565,26 +776,101 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
      * <p>统计文件是可选的展示数据，不参与提交校验；写入失败不影响快照本身的可用性。
      */
     @Override
-    public synchronized void recordStats(UUID id, java.time.Duration elapsed, long logicalBytes) throws IOException {
-        if (closed) throw new IOException("repository is closed");
+    public void recordStats(UUID id, java.time.Duration elapsed, long logicalBytes) throws IOException {
         if (elapsed.isNegative() || logicalBytes < 0) throw new IllegalArgumentException("invalid snapshot statistics");
-        var folder = snapshotDirectory(id, () -> {});
-        var temporary = root.resolve(".stats-" + id + ".tmp");
-        var content = "BaruSikoZako zstd stats 1\nelapsedMillis=" + elapsed.toMillis() + "\nlogicalBytes=" + logicalBytes + "\n";
-        try (var channel = FileChannel.open(temporary, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
-            StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-            channel.write(java.nio.ByteBuffer.wrap(content.getBytes(StandardCharsets.US_ASCII)));
-            channel.force(true);
-        }
+        acquire();
         try {
+            var folder = snapshotDirectory(id, () -> {});
+            var record = readCommit(folder, id);
+            var existingArchive = readArchiveBytesFromStats(folder);
+            var timing = "elapsedMillis=" + elapsed.toMillis() + "\nlogicalBytes=" + logicalBytes + "\n";
+            if (record.format() == Manifest.DEDUP_FORMAT) {
+                var content = dedupStats(existingArchive, timing);
+                var stats = folder.resolve(STATS);
+                long before = Files.isRegularFile(stats, LinkOption.NOFOLLOW_LINKS) ? Files.size(stats) : 0;
+                if (content.length() > before) {
+                    // A snapshot created before reserved stats may need extra bytes.
+                    try (var manifest = new BufferedInputStream(openFile(folder.resolve(MANIFEST)))) {
+                        var kind = Manifest.readParsedHeader(manifest, id, Manifest.DEDUP_FORMAT).dedup().kind();
+                        long limit = policies.dedup(kind).storageLimitBytes();
+                        if (limit > 0 && Math.addExact(totalRepositoryBytes(null, () -> {}), content.length() - before) > limit)
+                            throw new IOException("Repository storage limit would be exceeded by snapshot statistics");
+                    }
+                }
+                writeStatsFile(folder, id, content);
+            } else {
+                writeStatsFile(folder, id, STATS_HEADER + timing + archiveStatsLine(existingArchive));
+            }
+        } finally {
+            release();
+        }
+    }
+
+    private static String archiveStatsLine(java.util.OptionalLong bytes) {
+        return bytes.isPresent() ? "archiveBytes=" + bytes.getAsLong() + "\n" : "";
+    }
+
+    private static String dedupStats(java.util.OptionalLong bytes, String timing) {
+        // The blank padding reserves space for a later stats update without another budget increase.
+        return STATS_HEADER + archiveStatsLine(bytes) + timing + " ".repeat(DEDUP_STATS_RESERVE - timing.length());
+    }
+
+    private static long dedupArchiveBytes(Path folder, long newBlockBytes) throws IOException {
+        long bytes = newBlockBytes;
+        for (String file : new String[] { COMMIT, MANIFEST, CHUNK_INDEX, ZstdOverlay.INHERITED, ZstdOverlay.REMOVED }) {
+            Path path = folder.resolve(file);
+            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) bytes = Math.addExact(bytes, Files.size(path));
+        }
+        return bytes;
+    }
+
+    private void recordDedupAddedBytes(Path folder, UUID id, long newBlockBytes) {
+        try {
+            writeStatsFile(folder, id, STATS_HEADER + archiveStatsLine(java.util.OptionalLong.of(
+                dedupArchiveBytes(folder, newBlockBytes))));
+        } catch (IOException | RuntimeException failure) {
+            System.getLogger(ZstdRepository.class.getName()).log(System.Logger.Level.WARNING,
+                "Snapshot committed but dedup archive size statistics could not be recorded", failure);
+        }
+    }
+
+    private void writeStatsFile(Path folder, UUID id, String content) throws IOException {
+        var temporary = root.resolve(".stats-" + id + ".tmp");
+        try {
+            try (var channel = FileChannel.open(temporary, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                var bytes = java.nio.ByteBuffer.wrap(content.getBytes(StandardCharsets.US_ASCII));
+                while (bytes.hasRemaining()) channel.write(bytes);
+                channel.force(true);
+            }
             Files.move(temporary, folder.resolve(STATS), StandardCopyOption.ATOMIC_MOVE,
                 StandardCopyOption.REPLACE_EXISTING);
             directoryPersistence.force(folder);
             directoryPersistence.force(root);
-        } catch (IOException failure) {
-            Files.deleteIfExists(temporary);
+        } catch (IOException | RuntimeException failure) {
+            try {
+                Files.deleteIfExists(temporary);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
             throw failure;
         }
+    }
+
+    private static java.util.OptionalLong readArchiveBytesFromStats(Path folder) {
+        try {
+            var file = folder.resolve(STATS);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return java.util.OptionalLong.empty();
+            for (var line : Files.readAllLines(file, StandardCharsets.US_ASCII)) {
+                if (line.startsWith("archiveBytes=")) {
+                    long bytes = Long.parseLong(line.substring("archiveBytes=".length()).strip());
+                    if (bytes >= 0) return java.util.OptionalLong.of(bytes);
+                }
+            }
+        } catch (IOException | NumberFormatException ignored) {
+            // 统计文件不可读或损坏时保持未知
+        }
+        return java.util.OptionalLong.empty();
     }
 
     /** 损坏或缺失的统计只影响展示，不影响快照列表 */
@@ -637,7 +923,8 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
                     var record = readCommit(ordinaryDirectory(folder), folderId);
                     if (record.link() != null) {
                         checkedChain(folderId, checkpoint);
-                        ZstdOverlay.checkSidecars(folder, record.link().inherited(), record.link().removed(), checkpoint);
+                        if (!record.link().independent())
+                            ZstdOverlay.checkSidecars(folder, record.link().inherited(), record.link().removed(), checkpoint);
                         if (record.link().baseline().equals(id))
                             throw new io.github.zct_studio.barusikozako.backend.SnapshotInUseException(
                                 "snapshot is a live backup baseline");
@@ -656,6 +943,7 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
             } catch (IOException failure) {
                 throw new DeletionUncertain(failure);
             }
+            collectBlocksIfNoSnapshots(checkpoint);
             // 提交的删除现在独立于回收其文件。镜像的
             // 在维护期间，目录会在同一存储库锁下进行清理
         } finally {
@@ -665,6 +953,11 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
 
     @Override
     public List<UUID> oldestFullBackups(int count, boolean retention, long metadataBudget) throws IOException {
+        return oldestFullBackups(count, retention, metadataBudget, null);
+    }
+
+    @Override
+    public List<UUID> oldestFullBackups(int count, boolean retention, long metadataBudget, String source) throws IOException {
         if (count < 0) throw new IllegalArgumentException("negative backup count");
         acquire();
         try {
@@ -673,8 +966,10 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
                 for (var folder : folders) {
                     UUID id = snapshotDirectoryId(folder);
                     var record = readCommit(ordinaryDirectory(folder), id);
-                    if (record.format() == Manifest.FORMAT)
-                        full.add(readMetadata(folder, id, record, metadataBudget, () -> {}));
+                    if (record.link() == null) {
+                        var snapshot = readMetadata(folder, id, record, metadataBudget, () -> {});
+                        if (source == null || source.equals(snapshot.source())) full.add(snapshot);
+                    }
                 }
             }
             full.sort(java.util.Comparator.comparing(Snapshot::createdAt).thenComparing(Snapshot::id));
@@ -686,11 +981,72 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
     }
 
     @Override
+    public List<UUID> expiredFullBackups(Instant cutoff, boolean strict, long metadataBudget) throws IOException {
+        java.util.Objects.requireNonNull(cutoff);
+        acquire();
+        try {
+            var metadata = new java.util.HashMap<UUID, Snapshot>();
+            var children = new java.util.HashMap<UUID, List<UUID>>();
+            var roots = new ArrayList<Snapshot>();
+            try (var folders = Files.newDirectoryStream(snapshots)) {
+                for (var folder : folders) {
+                    UUID id = snapshotDirectoryId(folder);
+                    var record = readCommit(ordinaryDirectory(folder), id);
+                    var snap = readMetadata(folder, id, record, metadataBudget, () -> {});
+                    metadata.put(id, snap);
+                    if (record.link() == null) {
+                        roots.add(snap);
+                    } else {
+                        children.computeIfAbsent(record.link().baseline(), k -> new ArrayList<>()).add(id);
+                    }
+                }
+            }
+            // 至少保留每个来源最新的全量备份家族。
+            roots.sort(java.util.Comparator.comparing(Snapshot::createdAt).thenComparing(Snapshot::id).reversed());
+            var sources = new java.util.HashSet<String>();
+            var expired = new ArrayList<Snapshot>();
+            for (var rootSnap : roots) {
+                if (sources.add(rootSnap.source()) || !rootSnap.createdAt().isBefore(cutoff)) continue;
+                if (strict) {
+                    expired.add(rootSnap);
+                    continue;
+                }
+                boolean allExpired = true;
+                var visited = new java.util.HashSet<UUID>();
+                var queue = new ArrayList<UUID>();
+                queue.add(rootSnap.id());
+                visited.add(rootSnap.id());
+                for (int i = 0; i < queue.size(); i++) {
+                    var current = queue.get(i);
+                    var snap = metadata.get(current);
+                    if (snap == null || !snap.createdAt().isBefore(cutoff)) {
+                        allExpired = false;
+                        break;
+                    }
+                    for (var child : children.getOrDefault(current, List.of())) {
+                        if (visited.add(child)) queue.add(child);
+                    }
+                }
+                if (allExpired) expired.add(rootSnap);
+            }
+            expired.sort(java.util.Comparator.comparing(Snapshot::createdAt).thenComparing(Snapshot::id));
+            return expired.stream().map(Snapshot::id).toList();
+        } finally {
+            release();
+        }
+    }
+
+    @Override
     public List<UUID> previewSnapshotFamilies(List<UUID> roots, RemovalGuard guard) throws IOException {
+        return previewSnapshotFamilies(roots, true, guard);
+    }
+
+    @Override
+    public List<UUID> previewSnapshotFamilies(List<UUID> roots, boolean fullOnly, RemovalGuard guard) throws IOException {
         if (roots.isEmpty()) return List.of();
         acquire();
         try {
-            return snapshotRemovalOrder(roots, true, guard, () -> {}).stream().map(Point::id).toList();
+            return snapshotRemovalOrder(roots, fullOnly, guard, () -> {}).stream().map(Point::id).toList();
         } finally {
             release();
         }
@@ -709,7 +1065,8 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
                     throw new IOException("Duplicate snapshot " + id);
                 if (record.link() != null) {
                     checkedChain(id, checkpoint);
-                    ZstdOverlay.checkSidecars(folder, record.link().inherited(), record.link().removed(), checkpoint);
+                    if (!record.link().independent())
+                        ZstdOverlay.checkSidecars(folder, record.link().inherited(), record.link().removed(), checkpoint);
                     children.computeIfAbsent(record.link().baseline(), key -> new ArrayList<>()).add(id);
                 }
             }
@@ -718,9 +1075,9 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
         var queue = new ArrayList<UUID>();
         for (var id : roots) {
             var point = all.get(id);
-            if (point == null || (fullOnly && point.commit().format() != Manifest.FORMAT))
+            if (point == null || (fullOnly && point.commit().link() != null))
                 throw new IOException("Cleanup snapshot is missing or no longer a full backup: " + id);
-            if (point.commit().format() != Manifest.FORMAT && children.containsKey(id))
+            if (point.commit().link() != null && children.containsKey(id))
                 throw new io.github.zct_studio.barusikozako.backend.SnapshotInUseException("snapshot is a live backup baseline");
             queue.add(id);
         }
@@ -728,8 +1085,11 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
             var id = queue.get(i);
             if (removal.add(id)) queue.addAll(children.getOrDefault(id, List.of()));
         }
-        var order = new ArrayList<>(removal);
-        java.util.Collections.reverse(order);
+        var visited = new java.util.HashSet<UUID>();
+        var order = new ArrayList<UUID>(removal.size());
+        for (var id : removal) {
+            appendChildrenFirst(id, children, removal, visited, order);
+        }
         var points = new ArrayList<Point>(order.size());
         for (var id : order) {
             checkpoint.enter();
@@ -740,6 +1100,16 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
             points.add(all.get(id));
         }
         return points;
+    }
+
+    private static void appendChildrenFirst(UUID id, java.util.Map<UUID, List<UUID>> children,
+                                            java.util.Set<UUID> scope, java.util.Set<UUID> visited,
+                                            List<UUID> order) {
+        if (!visited.add(id)) return;
+        for (var child : children.getOrDefault(id, List.of())) {
+            if (scope.contains(child)) appendChildrenFirst(child, children, scope, visited, order);
+        }
+        order.add(id);
     }
 
     @Override
@@ -768,49 +1138,123 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
                 System.getLogger(ZstdRepository.class.getName()).log(System.Logger.Level.WARNING,
                     "Snapshot removals committed but file cleanup needs a retry", failure);
             }
+            collectBlocksIfNoSnapshots(checkpoint);
             return order.size();
         } finally {
             release();
         }
     }
 
+    private void collectBlocksIfNoSnapshots(CommitGate checkpoint) {
+        try {
+            try (var entries = Files.newDirectoryStream(snapshots)) {
+                if (entries.iterator().hasNext()) return;
+            }
+            recoverDeleted(checkpoint);
+            sweepBlocks(new ZstdChunks.LiveBlocks(1), policies.fixedChunks().cleanUnreferenced(),
+                policies.cdc().cleanUnreferenced(), checkpoint);
+        } catch (IOException failure) {
+            System.getLogger(ZstdRepository.class.getName()).log(System.Logger.Level.WARNING,
+                "All snapshots removed but dedup block cleanup needs a retry", failure);
+        }
+    }
+
     /** 在回收任何对象之前成功标记每个提交的块索引 */
+    @Override
     public long collectUnreferencedBlocks(int maximumReferences, long maximumIndexBytes, CommitGate checkpoint)
         throws IOException {
+        return collectUnreferencedBlocks(maximumReferences, maximumIndexBytes, false, checkpoint);
+    }
+
+    @Override
+    public long collectUnreferencedBlocks(int maximumReferences, long maximumIndexBytes, boolean forceSweep,
+                                          CommitGate checkpoint) throws IOException {
+        return collectUnreferencedBlocksResult(maximumReferences, maximumIndexBytes, forceSweep, checkpoint).reclaimedBytes();
+    }
+
+    @Override
+    public BlockCollection collectUnreferencedBlocksResult(int maximumReferences, long maximumIndexBytes, boolean forceSweep,
+                                                            CommitGate checkpoint) throws IOException {
         if (maximumReferences < 1 || maximumReferences > 1_000_000 || maximumIndexBytes < 1)
             throw new IllegalArgumentException("invalid collection budget");
         acquire();
         try {
-            forceRemoval();
-            var live = new java.util.HashSet<String>();
-            try (var folders = Files.newDirectoryStream(snapshots)) {
-                for (var folder : folders) {
-                    checkpoint.enter();
-                    UUID id = snapshotDirectoryId(folder);
-                    var record = readCommit(ordinaryDirectory(folder), id);
-                    if (record.link() != null) {
-                        checkedChain(id, checkpoint);
+            boolean cleanFixed = forceSweep || policies.fixedChunks().cleanUnreferenced();
+            boolean cleanCdc = forceSweep || policies.cdc().cleanUnreferenced();
+            return sweepUnreferencedInternal(maximumReferences, maximumIndexBytes, cleanFixed, cleanCdc,
+                null, null, null, null, checkpoint);
+        } finally {
+            release();
+        }
+    }
+
+    private BlockCollection sweepUnreferencedInternal(int maximumReferences, long maximumIndexBytes,
+                                           boolean cleanFixed, boolean cleanCdc,
+                                           Path stagedV4, UUID stagedId, String stagedManifestHash,
+                                           String stagedIndexHash, CommitGate checkpoint) throws IOException {
+        forceRemoval();
+        recoverDeleted(checkpoint);
+        if (!cleanFixed && !cleanCdc) return new BlockCollection(BlockCollectionStatus.DISABLED, 0);
+        var live = new ZstdChunks.LiveBlocks(maximumReferences);
+        try {
+            markLiveBlocks(maximumIndexBytes, stagedV4, stagedId, stagedManifestHash, stagedIndexHash, checkpoint, live);
+        } catch (ZstdChunks.CollectionBudget exhausted) {
+            System.getLogger(ZstdRepository.class.getName()).log(System.Logger.Level.WARNING,
+                "Skipping Zstd block collection: {0}", exhausted.getMessage());
+            return new BlockCollection(BlockCollectionStatus.SKIPPED_MARK_BUDGET, 0);
+        }
+        return BlockCollection.swept(sweepBlocks(live, cleanFixed, cleanCdc, checkpoint));
+    }
+
+    private long sweepBlocks(ZstdChunks.LiveBlocks live, boolean cleanFixed, boolean cleanCdc, CommitGate checkpoint)
+        throws IOException {
+        if (!cleanFixed && !cleanCdc) return 0;
+        return ZstdChunks.sweep(root, live, cleanFixed, cleanCdc, policies.fixedChunks().blockRetentionSeconds(),
+            policies.cdc().blockRetentionSeconds(), directoryPersistence, checkpoint);
+    }
+
+    private ZstdChunks.LiveBlocks rollbackLiveBlocks() throws IOException {
+        // Only a complete, durable view of the committed references permits immediate unlink.
+        forceRemoval();
+        var live = new ZstdChunks.LiveBlocks(ROLLBACK_REFERENCE_LIMIT);
+        markLiveBlocks(128L << 20, null, null, null, null, () -> {}, live);
+        return live;
+    }
+
+    private void markLiveBlocks(long maximumIndexBytes, Path stagedV4, UUID stagedId, String stagedManifestHash,
+                                String stagedIndexHash, CommitGate checkpoint, ZstdChunks.LiveBlocks live)
+        throws IOException {
+        try (var folders = Files.newDirectoryStream(snapshots)) {
+            for (var folder : folders) {
+                checkpoint.enter();
+                UUID id = snapshotDirectoryId(folder);
+                var record = readCommit(ordinaryDirectory(folder), id);
+                if (record.link() != null) {
+                    checkedChain(id, checkpoint);
+                    if (!record.link().independent())
                         ZstdOverlay.checkSidecars(folder, record.link().inherited(), record.link().removed(), checkpoint);
-                    }
-                    if (record.format() == Manifest.CHUNK_FORMAT) {
-                        ZstdChunks.mark(folder, id, record.manifestHash(), record.archiveHash(), maximumIndexBytes,
-                            maximumReferences, live, checkpoint);
-                    } else {
-                        try (var input = new DigestInputStream(new LimitedInputStream(
-                            new BufferedInputStream(openFile(folder.resolve(MANIFEST))), maximumIndexBytes), sha256())) {
-                            Manifest.readHeader(input, id);
-                            byte[] buffer = new byte[64 * 1024];
-                            while (input.read(buffer) != -1) checkpoint.enter();
-                            if (!record.manifestHash().equals(hex(input.getMessageDigest())))
-                                throw new IOException("legacy manifest differs from its commit");
-                        }
+                }
+                if (record.format() == Manifest.CHUNK_FORMAT) {
+                    ZstdChunks.mark(folder, id, record.manifestHash(), record.archiveHash(), maximumIndexBytes,
+                        live, checkpoint);
+                } else if (record.format() == Manifest.DEDUP_FORMAT) {
+                    ZstdChunks.markV4(folder, id, record.manifestHash(), record.archiveHash(), maximumIndexBytes,
+                        live, checkpoint);
+                } else {
+                    try (var input = ZstdChunks.collectionInput(folder.resolve(MANIFEST), maximumIndexBytes)) {
+                        Manifest.readHeader(input, id);
+                        byte[] buffer = new byte[64 * 1024];
+                        while (input.read(buffer) != -1) checkpoint.enter();
+                        if (!record.manifestHash().equals(hex(input.getMessageDigest())))
+                            throw new IOException("legacy manifest differs from its commit");
                     }
                 }
             }
-            recoverDeleted(checkpoint);
-            return ZstdChunks.sweep(root, live, directoryPersistence, checkpoint);
-        } finally {
-            release();
+        }
+        // 将正在提交中的暂存快照也计入活跃引用，避免存储限额清扫误删刚写入的新块
+        if (stagedV4 != null) {
+            ZstdChunks.markV4(stagedV4, stagedId, stagedManifestHash, stagedIndexHash,
+                maximumIndexBytes, live, checkpoint);
         }
     }
 
@@ -1138,13 +1582,40 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
 
     private void publish(Path staged, Path destination, UUID id, UUID operationId, String format,
                          String manifestHash, String payloadHash, DeltaLink link, CommitGate gate) throws IOException {
+        writeCommit(staged, id, operationId, format, manifestHash, payloadHash, link);
+        publishPrepared(staged, destination, gate);
+    }
+
+    private void publishDedup(Path staged, Path destination, UUID id, UUID operationId,
+                              String manifestHash, String indexHash, DeltaLink link, long newBlockBytes,
+                              ZstdMode.DedupPolicy policy, CommitGate checkpoint, CommitGate gate) throws IOException {
+        writeCommit(staged, id, operationId, DEDUP_COMMIT, manifestHash, indexHash, link);
+        var stats = staged.resolve(STATS);
+        try (var output = newFile(stats)) {
+            var bytes = java.util.OptionalLong.of(dedupArchiveBytes(staged, newBlockBytes));
+            output.write(dedupStats(bytes, "").getBytes(StandardCharsets.US_ASCII));
+        }
+        force(stats);
+        checkStorageLimit(policy, staged, id, manifestHash, indexHash, checkpoint);
+        publishPrepared(staged, destination, gate);
+    }
+
+    private static void writeCommit(Path staged, UUID id, UUID operationId, String format,
+                                    String manifestHash, String payloadHash, DeltaLink link) throws IOException {
         try (var record = newFile(staged.resolve(COMMIT))) {
             var value = format + "\n" + id + "\n" + operationId + "\n" + manifestHash + "\n" + payloadHash + "\n";
-            if (link != null) value += (link.differential() ? "differential" : "incremental") + "\n" +
-                link.baseline() + "\n" + link.identity() + "\n" + link.inherited() + "\n" + link.removed() + "\n";
+            if (link != null) {
+                String kind = (link.differential() ? "differential" : "incremental")
+                    + (link.independent() ? "-independent" : "");
+                value += kind + "\n" + link.baseline() + "\n" + link.identity() + "\n"
+                    + link.inherited() + "\n" + link.removed() + "\n";
+            }
             record.write(value.getBytes(StandardCharsets.US_ASCII));
         }
         force(staged.resolve(COMMIT));
+    }
+
+    private void publishPrepared(Path staged, Path destination, CommitGate gate) throws IOException {
         directoryPersistence.force(staged);
         directoryPersistence.force(root);
         if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) throw new IOException("snapshot already exists");
@@ -1158,7 +1629,8 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
         }
     }
 
-    private record DeltaLink(UUID baseline, String identity, String inherited, String removed, boolean differential) {}
+    private record DeltaLink(UUID baseline, String identity, String inherited, String removed,
+                             boolean differential, boolean independent) {}
 
     private record Commit(UUID operationId, String manifestHash, String archiveHash, long format, String identity,
                           DeltaLink link) {}
@@ -1169,21 +1641,56 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
             if (data.length == 1024) throw new IOException("oversized snapshot commit");
             var lines = new String(data, StandardCharsets.US_ASCII).split("\n", -1);
             boolean delta = lines[0].equals(DELTA_COMMIT);
-            if (lines.length != (delta ? 11 : 6) ||
-                !(delta || lines[0].equals(COMMIT_FORMAT) || lines[0].equals(CHUNK_COMMIT)) ||
+            boolean dedup = lines[0].equals(DEDUP_COMMIT);
+            boolean hasLink = delta || (dedup && lines.length > 5 && !lines[5].isEmpty());
+            if (lines.length != (hasLink ? 11 : 6) ||
+                !(delta || dedup || lines[0].equals(COMMIT_FORMAT) || lines[0].equals(CHUNK_COMMIT)) ||
                 !lines[1].equals(expected.toString()) || !isDigest(lines[3]) || !isDigest(lines[4]) ||
                 !lines[lines.length - 1].isEmpty())
                 throw new IOException("invalid snapshot commit");
             UUID operation = UUID.fromString(lines[2]);
             if (!operation.toString().equals(lines[2])) throw new IOException("noncanonical snapshot operation");
             DeltaLink link = null;
-            long format = lines[0].equals(CHUNK_COMMIT) ? Manifest.CHUNK_FORMAT : Manifest.FORMAT;
-            if (delta) {
-                if (!(lines[5].equals("differential") || lines[5].equals("incremental")) ||
-                    !canonicalId(lines[6]) || !isDigest(lines[7]) || !isDigest(lines[8]) || !isDigest(lines[9]))
+            long format = dedup ? Manifest.DEDUP_FORMAT
+                : lines[0].equals(CHUNK_COMMIT) ? Manifest.CHUNK_FORMAT : Manifest.FORMAT;
+            if (hasLink) {
+                boolean differential;
+                boolean independent;
+                switch (lines[5]) {
+                    case "differential" -> { differential = true; independent = false; }
+                    case "incremental" -> { differential = false; independent = false; }
+                    case "differential-independent" -> {
+                        if (!dedup) throw new IOException("invalid snapshot baseline reference");
+                        differential = true; independent = true;
+                    }
+                    case "incremental-independent" -> {
+                        if (!dedup) throw new IOException("invalid snapshot baseline reference");
+                        differential = false; independent = true;
+                    }
+                    default -> throw new IOException("invalid snapshot baseline reference");
+                }
+                if (!canonicalId(lines[6]) || !isDigest(lines[7]) || !isDigest(lines[8]) || !isDigest(lines[9]))
                     throw new IOException("invalid snapshot baseline reference");
-                format = DELTA_FORMAT;
-                link = new DeltaLink(UUID.fromString(lines[6]), lines[7], lines[8], lines[9], lines[5].equals("differential"));
+                if (independent && (!ZERO_DIGEST.equals(lines[8]) || !ZERO_DIGEST.equals(lines[9])))
+                    throw new IOException("invalid independent delta link digests");
+                if (delta) format = DELTA_FORMAT;
+                link = new DeltaLink(UUID.fromString(lines[6]), lines[7], lines[8], lines[9], differential, independent);
+            }
+            if (dedup) {
+                try (var manifest = new BufferedInputStream(openFile(folder.resolve(MANIFEST)))) {
+                    var header = Manifest.readParsedHeader(manifest, expected, Manifest.DEDUP_FORMAT).dedup();
+                    boolean differential = switch (header.layout()) {
+                        case DIFFERENTIAL_FIXED_CHUNKS, DIFFERENTIAL_CDC -> true;
+                        default -> false;
+                    };
+                    boolean requiresLink = differential || switch (header.layout()) {
+                        case INCREMENTAL_FIXED_CHUNKS, INCREMENTAL_CDC -> true;
+                        default -> false;
+                    };
+                    if (requiresLink != hasLink || (link != null
+                        && (link.differential() != differential || link.independent() != header.independentManifest())))
+                        throw new IOException("dedup manifest layout differs from snapshot commit");
+                }
             }
             var digest = sha256();
             digest.update(data);
@@ -1227,15 +1734,31 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
 
     private static void discard(Path staged) throws IOException {
         for (String file : new String[] { COMMIT, MANIFEST, ARCHIVE, CHUNK_INDEX, CHUNK_STAGE, STATS,
-            ZstdOverlay.INHERITED, ZstdOverlay.REMOVED })
+            ZstdChunks.ROLLBACK_LOG, ZstdOverlay.INHERITED, ZstdOverlay.REMOVED })
             Files.deleteIfExists(staged.resolve(file));
+        Path localBlocks = staged.resolve(ZstdChunks.LOCAL_BLOCKS);
+        if (Files.exists(localBlocks, LinkOption.NOFOLLOW_LINKS)) {
+            deleteLocalBlocks(localBlocks);
+        }
         Files.delete(staged);
+    }
+
+    private static void deleteLocalBlocks(Path dir) throws IOException {
+        try (var shards = Files.newDirectoryStream(ordinaryDirectory(dir))) {
+            for (var shard : shards) {
+                try (var files = Files.newDirectoryStream(ordinaryDirectory(shard))) {
+                    for (var file : files) Files.delete(file);
+                }
+                Files.delete(shard);
+            }
+        }
+        Files.delete(dir);
     }
 
     private void recoverPending() throws IOException {
         try (var candidates = Files.newDirectoryStream(root, path -> PENDING_NAME.matcher(path.getFileName().toString()).matches())) {
             for (var candidate : candidates) {
-                checkArtifacts(ordinaryDirectory(candidate));
+                checkArtifacts(ordinaryDirectory(candidate), true);
                 // 规范快照是不可变的。一个已完全编写但未发表的阶段
                 // 仍处于废弃状态，并且无法在重新打开时替换或删除已提交的快照
                 discard(candidate);
@@ -1246,11 +1769,32 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
     }
 
     private static void checkArtifacts(Path folder) throws IOException {
+        checkArtifacts(folder, false);
+    }
+
+    private static void checkArtifacts(Path folder, boolean staged) throws IOException {
         try (var files = Files.newDirectoryStream(folder)) {
             for (var file : files) {
                 var name = file.getFileName().toString();
+                if (name.equals(ZstdChunks.LOCAL_BLOCKS)) {
+                    try (var shards = Files.newDirectoryStream(ordinaryDirectory(file))) {
+                        for (var shard : shards) {
+                            if (!shard.getFileName().toString().matches("[0-9a-f]{2}"))
+                                throw new IOException("unexpected local block shard");
+                            try (var blocks = Files.newDirectoryStream(ordinaryDirectory(shard))) {
+                                for (var block : blocks) {
+                                    if (!block.getFileName().toString().matches("[0-9]+\\.zst") ||
+                                        !Files.isRegularFile(block, LinkOption.NOFOLLOW_LINKS))
+                                        throw new IOException("unexpected local block object");
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (!(name.equals(COMMIT) || name.equals(MANIFEST) || name.equals(ARCHIVE) ||
                     name.equals(CHUNK_INDEX) || name.equals(CHUNK_STAGE) || name.equals(STATS) ||
+                    (staged && name.equals(ZstdChunks.ROLLBACK_LOG)) ||
                     name.equals(ZstdOverlay.INHERITED) || name.equals(ZstdOverlay.REMOVED)) ||
                     !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
                     throw new IOException("unexpected snapshot artifact");

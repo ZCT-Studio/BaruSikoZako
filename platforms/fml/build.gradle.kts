@@ -476,7 +476,7 @@ for ((loader, version) in versions) {
     addCompileDependency(main, project(apiPath))
     for (module in backendComponents + ":backends:spi") addCompileDependency(backend, project(module))
     addCompileDependency(main, libs.snakeyaml)
-    val backendMeta = metadataFile("${loader}BackendMetadata", toml, metadata(loader, "barusikozako_backendzstd", "ZakoBak Zstd (Bundled)"))
+    val backendMeta = metadataFile("${loader}BackendMetadata", toml, metadata(loader, "barusikozako_backendzstd", "BaruSikoZako Backend-Zstd (Bundled)"))
     val backendJarJar = jarJarMetadata("${loader}Backend", backendLibraries)
     // 精简 backendLibraries 里打包进 jarjar 的 jar（zstd-jni native 库、非 relocate 场景的 commons-compress）。
     val stripBackendLibraries = tasks.register("${loader}StripBackendLibraries") {

@@ -47,7 +47,12 @@ public record Snapshot(UUID id, Instant createdAt, String source, Consistency co
     }
 
     /** 新快照的提交布局；旧后端可以不提供 */
-    public enum Layout { FULL, INCREMENTAL, DIFFERENTIAL }
+    public enum Layout {
+        FULL, INCREMENTAL, DIFFERENTIAL,
+        FIXED_CHUNKS, CDC,
+        FULL_FIXED_CHUNKS, INCREMENTAL_FIXED_CHUNKS, DIFFERENTIAL_FIXED_CHUNKS,
+        FULL_CDC, INCREMENTAL_CDC, DIFFERENTIAL_CDC
+    }
 
     /** 备份完成时记录的展示信息；无法取得时保持空值 */
     public record Stats(OptionalLong archiveBytes, OptionalLong logicalBytes, Optional<Duration> elapsed, Layout layout) {

@@ -5,57 +5,40 @@ Please read [CHANGELOG.README.md](CHANGELOG.README.md)!
 
 ## [Unreleased / 未发布]
 
-## [1.3.1] - 2026-11-29
+## [1.4.0] - 2026-12-02
 
 ### Added / 新增
 
-- Zstd can limit the number of retained full backups with `maxFullBackups`. The default of 0 disables automatic deletion. Removing a full backup also removes snapshots that depend on it.
-<br> Zstd 可通过 `maxFullBackups` 限制保留的全量备份数量。默认值 0 表示关闭自动删除。删除全量备份时也会删除依赖它的快照。
-- Use `/zakobak_zstd clean <count>` to request cleanup of the oldest full backups and their dependants. Use `clean y-<ID>` to confirm or `clean n-<ID>` to cancel the request.
-<br> 使用 `/zakobak_zstd clean <数量>` 请求清理最旧的全量备份和依赖快照，再用 `clean y-<ID>` 确认或 `clean n-<ID>` 取消。
-- Configure whether to keep the displaced world through `recovery.keepAfterRecovery` and `recovery.keepAfterRollback`. Recovery defaults to discarding it after success and rollback defaults to keeping it.
-<br> 通过 `recovery.keepAfterRecovery` 和 `recovery.keepAfterRollback` 设置是否保留被替换的原世界。恢复点恢复成功后默认清理原世界，备份回滚成功后默认保留原世界。
+- Added FastCDC content-defined chunking (`cdc`) and combined traditional + deduplicated backup modes (`full_fixed-chunks`, `incremental_fixed-chunks`, `differential_fixed-chunks`, `full_cdc`, `incremental_cdc`, `differential_cdc`), with per-mode snapshot layout labels.
+<br> 新增 FastCDC 可变分块去重模式（`cdc`）以及全部 6 种传统与去重组合备份模式（`full_fixed-chunks`、`incremental_fixed-chunks`、`differential_fixed-chunks`、`full_cdc`、`incremental_cdc`、`differential_cdc`），并按实际模式记录与展示快照类型。
+- Added configurable deduplication options: chunk sizes (`256KB` fixed, `64KB/256KB/1MB` CDC by default), hash algorithms (`SHA-256`, `SHA-512`, `SHA3-256`), duplicate detection toggle, independent manifests, unreferenced block cleanup, block retention duration, repository storage limit, optional pool isolation (`dedup.isolatePools`), and optional write-time verification of existing blocks (`dedup.verifyExistingOnWrite`).
+<br> 新增去重快照可配项：分块大小（默认固定 `256KB`、CDC `64KB/256KB/1MB`）、哈希算法（`SHA-256`、`SHA-512`、`SHA3-256`）、重复块检测开关、独立清单开关、未引用块清理开关、数据块保留时间、存储空间上限、可选分块池隔离（`dedup.isolatePools`）及写入命中校验开关（`dedup.verifyExistingOnWrite`）。
+- Added automatic backup age retention (`retention.maxAgeSeconds`, disabled by default) with optional strict mode (`retention.strictAgeDeletion`, disabled by default; when off, a dependency chain is only removed after all its dependants expire).
+<br> 新增备份时间保留策略（`retention.maxAgeSeconds`，默认关闭）及可选严格模式（`retention.strictAgeDeletion`，默认关闭，关闭时需等待整条依赖链全部过期才整体删除）。
+- Applied automatic full-backup count retention per source and kept each source's newest full backup family during age cleanup. Deduplicated block retention starts when GC first observes an unreferenced block. Isolated pools use their own retention, and shared pools use the longer duration.
+<br> 自动按数量保留全量备份时按备份来源分别计算，按时间清理时保留每个来源最新的全量备份家族。去重块的保留期从 GC 首次发现块无引用时起算，独立池各用各的保留期，共享池采用其中较长的保留期。
+- Deleting a baseline snapshot with dependants via `/barusikozako delete` now requires two-step confirmation (`delete y-<ID>` / `delete n-<ID>`) and reports how many dependent backups will be removed.
+<br> 使用 `/barusikozako delete` 删除存在依赖备份的基线快照时，现在需要二次确认（`delete y-<ID>` / `delete n-<ID>`）并提示将连带删除的依赖数量。
+- Added `/zakobak_zstd gc` to manually trigger garbage collection of expired snapshots and unreferenced dedup blocks, and automatically sweep unreferenced dedup blocks when all snapshots are deleted.
+<br> 新增 `/zakobak_zstd gc` 手动触发垃圾回收（清理过期快照与未引用去重块），并在全部快照被删除时同步清理未引用去重数据块。
+- Manual Zstd GC reports when marking exceeds its budget and block cleanup is skipped. Dedup storage limits include commit records and snapshot statistics. Standalone validates migrated configuration before replacing the original.
+<br> 手动 Zstd GC 会报告标记预算耗尽导致的块清理跳过。去重存储限额计入提交记录与快照统计。Standalone 在替换原文件前验证迁移后的配置。
 
 ### Changed / 变更
 
-- Universal mod JARs share one bundled Zstd backend across loaders, reducing the download size by about 4.3 MiB.
-<br> 全加载器本体 JAR 共用一份内嵌 Zstd 后端，下载体积减少约 4.3 MiB。
-- Zstd bump to v1.4.0.
-<br> Zstd 版本提升至 v1.4.0。
+- Modularized `barusikozako_backendzstd.yml` into `schema: 2` (`traditional` and `dedup` blocks) with automatic migration from `schema: 1`, defaulted `writeMode` to `incremental` and `gcIntervalSeconds` to `6h`, and enabled automatic latest-full baseline selection and rollover for differential backups.
+<br> 将 `barusikozako_backendzstd.yml` 升级为模块化 `schema: 2`（`traditional` 与 `dedup` 两大配置块）并自动迁移 `schema: 1` 旧配置；默认 `writeMode` 为 `incremental`、`gcIntervalSeconds` 为 `6h`，差异备份默认自动选择最新全量基线并支持按数量/比例/时间阈值自动轮转。
+- Deduplicated snapshots now record and display their newly written archive size (`archiveBytes`), and skip redundant decompression checks on existing dedup block hits by default (`dedup.verifyExistingOnWrite: false`) for faster backups; periodic `verify` is recommended to detect underlying storage corruption.
+<br> 去重快照现在会记录并展示本次新增占用体积（`archiveBytes`），且写入命中已有去重块时默认跳过重复解压校验（`dedup.verifyExistingOnWrite: false`）以大幅提升备份速度；建议定期执行 `verify` 以排查底层存储损坏。
+- Unified YAML configuration files (`server.yml`, `api.yml`, and backend configs) to native YAML scalar types with automatic migration from legacy quoted files (JavaAgent/Standalone rewrites preserve standard headers only), raised the config size limit to 64 KiB, updated `progress.yml` (`schema: 4`) keys to `camelCase` (legacy `schema: 3` files remain readable with their existing settings), and set `verify.nonInitiated.audience` to `operators` by default.
+<br> 统一 `server.yml`、`api.yml` 与后端配置文件为原生 YAML 标量类型并自动迁移旧版引号格式（JavaAgent/Standalone 迁移重写仅保留标准头部注释），配置大小上限放宽至 64 KiB，将 `progress.yml`（`schema: 4`）键名统一为 `camelCase`（旧版 `schema: 3` 仍可读取并保留原有设置），并将 `verify.nonInitiated.audience` 默认值调整为 `operators`。
 
 ### Fixed / 修复
 
-- Recovery notices now say the world was recovered and show the selected recovery point time in UTC. Command help lists the current rollback, recovery and Zstd cleanup syntax.
-<br> 恢复提示现在显示世界已恢复，并列出所选恢复点的 UTC 时间。指令帮助同步更新了回滚、恢复和 Zstd 清理用法。
-
->**_This Changelog is AIGC and verified_**
-><br>**_本次更新日志为AI生成内容，并且经过验证_**
-
-## [1.3.0] - 2026-11-29
-
-### Added / 新增
-
-- Added world-scoped recovery points with startup restoration, cleanup, and cancellation commands.
-<br> 新增按存档分组的恢复点，以及启动前恢复、清理和取消指令。
-- Recovery points are stored under `barusikozako/recovery/<world>/`. Use `/barusikozako recovery <point>` to queue a restore, `recovery force <world>:<point>` to select another world's point, and `recovery clean <point>` or `recovery clean other <world>:<point>` to clean up points. Restoring a recovery point preserves the displaced world as another recovery point.
-<br> 恢复点保存在 `barusikozako/recovery/<存档名>/`。使用 `/barusikozako recovery <恢复点>` 排队恢复，使用 `recovery force <存档名>:<恢复点>` 选择其他存档的恢复点，使用 `recovery clean <恢复点>` 或 `recovery clean other <存档名>:<恢复点>` 清理恢复点。恢复时，原世界会保存为新的恢复点。
-- Added `/barusikozako cancel recovery` to cancel a queued recovery. A queued recovery point is protected from cleanup until its request is cancelled or completed.
-<br> 新增 `/barusikozako cancel recovery`，用于取消排队中的恢复。恢复点排队期间受到清理保护，直到请求取消或完成。
-- Added `/barusikozako cancel rollback` to cancel a queued rollback.
-<br> 新增 `/barusikozako cancel rollback`，用于取消排队中的回滚。
-- Added `zakobak_zstd` and `zakobackup_zstd` command aliases for Zstd configuration.
-<br> 新增 `zakobak_zstd` 和 `zakobackup_zstd` 指令别名，用于配置 Zstd。
-- Integrations now receive the server state view after the backup service: online player count, dedicated-server flag, world-loaded flag, message delivery to players or administrators, and subscribable server lifecycle events (started, empty, occupied). Values are consistent snapshots that can be read from any thread, and queries fail loudly once the world is unloading instead of reporting an empty server.
-<br> 集成现在会在备份服务之后收到服务器状态视图：在线人数、是否独立服务器、世界是否加载、向玩家或管理员发送消息，以及可订阅的服务器生命周期事件（启动、无人、有人）。数值是一致快照，可在任意线程读取；世界卸载后查询会明确失败，而不是报告“空服”。
-- Every change of the online player count is logged once (`Online players 1 -> 0`), and integration log lines now reach `latest.log` through SLF4J instead of only the console.
-<br> 在线人数每次变化都会记录一行（`Online players 1 -> 0`）；集成日志改走 SLF4J 写入 `latest.log`，不再只出现在控制台。
-- Scheduled integrations can therefore run on player-state boundaries without polling: `server.empty` fires only when the count drops to zero, `server.occupied` only when it rises from zero, and neither fires for the initial state or during shutdown.
-<br> 因此定时类集成可以基于玩家状态边沿工作而无需轮询：`server.empty` 只在人数降为零时触发，`server.occupied` 只在人数从零上升时触发；初始状态与关闭过程都不产生事件。
-
-### Fixed / 修复
-
-- Fixed recovery-point cleanup on Windows when directories on the same volume were incorrectly identified as crossing a filesystem boundary. Interrupted cleanup can be retried with the same command.
-<br> 修复 Windows 上清理恢复点时，同一卷内的目录被误判为跨文件系统的问题。中断后的清理可使用原命令重试。
+- Failed or cancelled deduplicated backups now attempt safe rollback even if closing snapshot metadata fails. If reference marking exceeds its rollback budget, blocks are retained for GC.
+<br> 去重备份失败或取消时，即使关闭快照元数据失败也会尝试安全回滚。即时回滚的引用标记预算耗尽时，数据块保留至后续 GC。
+- Agent, Standalone and game configuration migrations now validate YAML consistently. If atomic replacement fails and the original is intact, the validated settings remain active. Unreadable integration authorization settings deny external integrations.
+<br> Agent、Standalone 与游戏内配置迁移统一校验 YAML。原子替换失败且原文件完整时，已校验的配置继续生效。集成授权配置无法读取时，拒绝外部集成。
 
 >**_This Changelog is AIGC and verified_**
 ><br>**_本次更新日志为AI生成内容，并且经过验证_**

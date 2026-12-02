@@ -4,7 +4,7 @@
 package io.github.zct_studio.barusikozako;
 
 import java.io.IOException;
-import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -63,7 +63,12 @@ record ApiConfig(boolean authorization, Set<String> integrations, Set<String> ma
     }
 
     static ApiConfig load(boolean createFile) throws IOException {
-        return parse(YamlSettings.load(file(), defaults(), createFile, Map::of, HEADER));
+        var target = file();
+        var defaults = defaults();
+        var values = YamlSettings.load(target, defaults, createFile, ApiConfig::legacyDefaults, HEADER);
+        var parsed = parse(values);
+        if (createFile) YamlSettings.rewriteLegacyQuoted(target, defaults, values, HEADER);
+        return parsed;
     }
 
     static Map<String, String> defaults() {
@@ -96,29 +101,25 @@ record ApiConfig(boolean authorization, Set<String> integrations, Set<String> ma
         }
     }
 
-    /** 仍是刚生成、未改动的 api.yml：授权关闭且三份名单为空 */
-    private static boolean isPristine(Path target) {
+    static ApiConfig loadForIntegrations() {
         try {
-            var existing = parse(YamlSettings.load(target, defaults(), false, Map::of, HEADER));
-            return !existing.authorization() && existing.integrations().isEmpty()
-                && existing.maintenanceIntegrations().isEmpty() && existing.lifecycleIntegrations().isEmpty();
-        } catch (IOException | RuntimeException unreadable) {
-            return false;
+            return load(true);
+        } catch (IOException | RuntimeException failure) {
+            LOG.log(System.Logger.Level.WARNING, "Cannot read integration authorization; denying external integrations", failure);
+            return new ApiConfig(true, Set.of(), Set.of(), Set.of());
         }
     }
 
-    /**
-     * 把旧版 {@code server.yml} 中的 {@code api.*} 迁移到 {@code api.yml}。
-     * 只在 api.yml 尚不存在时写入；已存在时仅提示旧键被忽略，不覆盖用户当前配置。
-     */
-    static void migrateLegacy(Map<String, String> legacy) {
-        if (legacy == null || legacy.isEmpty()) return;
-        Path target = file();
-        if (Files.exists(target) && !isPristine(target)) {
-            LOG.log(System.Logger.Level.INFO,
-                "api.* keys in server.yml are ignored; integration authorization now lives in api.yml");
-            return;
+    // Called only when api.yml is missing, including reads during offline recovery.
+    private static Map<String, String> legacyDefaults() throws IOException {
+        Map<String, String> legacy;
+        try {
+            legacy = io.github.zct_studio.barusikozako.internal.CheckedYaml.parse(
+                YamlSettings.readText(file().resolveSibling("server.yml")));
+        } catch (NoSuchFileException absent) {
+            return Map.of();
         }
+        if (legacy.keySet().stream().noneMatch(key -> key.startsWith("api."))) return Map.of();
         var migrated = defaults();
         boolean authorized = false;
         for (var entry : legacy.entrySet()) {
@@ -136,18 +137,7 @@ record ApiConfig(boolean authorization, Set<String> integrations, Set<String> ma
         }
         // 旧版只要配置了名单就说明在使用授权，迁移后保持开启；否则保持新的默认值（关闭）。
         migrated.put("authorization.enabled", Boolean.toString(authorized));
-        try {
-            parse(migrated);
-        } catch (IOException invalid) {
-            LOG.log(System.Logger.Level.WARNING, "Legacy api.* settings are invalid and were not migrated", invalid);
-            return;
-        }
-        try {
-            YamlSettings.load(target, migrated, true, Map::of, HEADER);
-            LOG.log(System.Logger.Level.INFO,
-                "Moved integration authorization from server.yml to api.yml (enabled={0})", authorized);
-        } catch (IOException failure) {
-            LOG.log(System.Logger.Level.WARNING, "Could not write api.yml", failure);
-        }
+        parse(migrated);
+        return migrated;
     }
 }

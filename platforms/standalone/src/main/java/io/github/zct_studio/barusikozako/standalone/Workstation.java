@@ -97,7 +97,10 @@ public final class Workstation {
     }
 
     public enum BackupMode {
-        CONFIGURED, FULL, INCREMENTAL, DIFFERENTIAL, REBUILD, FIXED_CHUNKS
+        CONFIGURED, FULL, INCREMENTAL, DIFFERENTIAL, REBUILD,
+        FIXED_CHUNKS, CDC,
+        FULL_FIXED_CHUNKS, INCREMENTAL_FIXED_CHUNKS, DIFFERENTIAL_FIXED_CHUNKS,
+        FULL_CDC, INCREMENTAL_CDC, DIFFERENTIAL_CDC
     }
 
     public List<SnapshotView> list() throws IOException {
@@ -150,11 +153,7 @@ public final class Workstation {
 
     private static SnapshotView view(Snapshot snapshot) {
         var stats = snapshot.stats();
-        var layout = stats.map(s -> switch (s.layout()) {
-            case FULL -> "FULL";
-            case INCREMENTAL -> "INCREMENTAL";
-            case DIFFERENTIAL -> "DIFFERENTIAL";
-        }).orElse("FULL");
+        var layout = stats.map(s -> s.layout().name()).orElse("FULL");
         return new SnapshotView(snapshot.id(), snapshot.createdAt(), snapshot.source(), snapshot.consistency(),
             layout, stats.map(Snapshot.Stats::archiveBytes).orElse(OptionalLong.empty()),
             stats.map(Snapshot.Stats::logicalBytes).orElse(OptionalLong.empty()),
@@ -193,6 +192,19 @@ public final class Workstation {
         if (canonical.startsWith(worldRoot) || worldRoot.startsWith(canonical))
             throw new IOException("Repository overlaps the world directory");
 
+        var operation = UUID.randomUUID();
+        var snapshot = new Snapshot(UUID.randomUUID(), Instant.now(), SOURCE_ID, config.consistency(),
+            Optional.of(new Snapshot.Trigger("standalone", note == null ? "" : note, java.util.Map.of())));
+        if (mode == BackupMode.REBUILD) {
+            if (baseline == null) throw new IOException("Rebuild mode requires a baseline snapshot");
+            try (var repo = openForRead()) {
+                listener.message("Rebuilding independent snapshot from " + baseline);
+                repo.rebuild(baseline, snapshot, operation,
+                    BackupEngine.readPreparation(config.readLimits(), () -> {}, config.readBytesPerSecond()), () -> {});
+                listener.message("Rebuild committed: " + snapshotFolderName(snapshot));
+            }
+            return resolveByUuid(snapshot.id().toString());
+        }
         var exclusions = BackupExclusions.load(configDir, worldRoot, false,
             config.parseGitignore(), config.parsePteroignore(), gameRoot);
         var staging = gameRoot.resolve("barusikozako").resolve(".staging");
@@ -200,14 +212,10 @@ public final class Workstation {
         StagedDirectoryView.cleanupAbandoned(staging);
         var budget = new StagedDirectoryView.CopyBudget(config.readLimits().contentBytes(),
             config.readLimits().entries(), 128);
-        var operation = UUID.randomUUID();
-        var snapshot = new Snapshot(UUID.randomUUID(), Instant.now(), SOURCE_ID, config.consistency(),
-            Optional.of(new Snapshot.Trigger("standalone", note == null ? "" : note, java.util.Map.of())));
         long started = System.nanoTime();
         var logical = new java.util.concurrent.atomic.AtomicLong();
-        // 引擎在 backup 内部拥有并关闭该视图
-        var captured = StagedDirectoryView.copy(worldRoot, staging, budget, () -> {}, (file, target, size) -> false);
-        try (var repo = open(mode, baseline)) {
+        try (var captured = StagedDirectoryView.copy(worldRoot, staging, budget, () -> {}, (file, target, size) -> false);
+             var repo = open(mode, baseline)) {
             listener.message("Backing up " + worldRoot + " (" + mode + ")");
             long known = captured.totalBytes();
             new BackupEngine().backup(captured, repo, snapshot, operation, config.readLimits(), () -> {},
@@ -272,14 +280,7 @@ public final class Workstation {
 
     private ManagedRepository open(BackupMode mode, UUID baseline) throws IOException {
         var settings = provider.configure(config.backendSettings());
-        String operation = switch (mode) {
-            case CONFIGURED -> "CONFIGURED";
-            case FULL -> "FULL";
-            case INCREMENTAL -> "INCREMENTAL";
-            case DIFFERENTIAL -> "DIFFERENTIAL";
-            case REBUILD -> "REBUILD";
-            case FIXED_CHUNKS -> "FIXED_CHUNKS";
-        };
+        String operation = mode.name();
         Files.createDirectories(repositoryPath());
         return settings.open(repositoryPath().toRealPath(), NativeSync::forceDirectory, operation, baseline);
     }

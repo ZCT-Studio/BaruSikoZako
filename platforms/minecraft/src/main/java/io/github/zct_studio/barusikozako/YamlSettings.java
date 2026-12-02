@@ -3,27 +3,18 @@
 
 package io.github.zct_studio.barusikozako;
 
+import io.github.zct_studio.barusikozako.internal.CheckedYaml;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import org.yaml.snakeyaml.LoaderOptions;
-import org.yaml.snakeyaml.Yaml;
-import org.yaml.snakeyaml.constructor.SafeConstructor;
-import org.yaml.snakeyaml.error.YAMLException;
 
 final class YamlSettings {
     static final String SCHEMA = "schema";
-    private static final int MAX_BYTES = 16 * 1024;
-    private static final int MAX_DEPTH = 4;
 
     interface Migration { Map<String, String> read() throws IOException; }
     interface Validator { void validate(Map<String, String> values) throws IOException; }
@@ -46,51 +37,90 @@ final class YamlSettings {
         return load(file, defaults, create, migration, UNITS_HEADER);
     }
 
-    static Map<String, String> load(Path file, Map<String, String> defaults, boolean create, Migration migration,
+    static synchronized Map<String, String> load(Path file, Map<String, String> defaults, boolean create, Migration migration,
                                     String header) throws IOException {
         try {
-            return parse(readText(file));
+            return CheckedYaml.parse(readText(file));
         } catch (NoSuchFileException absent) {
             var settings = new LinkedHashMap<>(defaults);
-            settings.putAll(migration.read());
+            var migrated = migration.read();
+            settings.putAll(migrated);
             if (!create) return settings;
-            Files.createDirectories(file.getParent());
+            var content = encode(settings, header);
             try {
-                Files.write(file, encode(settings, header), StandardOpenOption.CREATE_NEW);
+                Files.createDirectories(file.getParent());
+                if (migrated.isEmpty()) Files.write(file, content, StandardOpenOption.CREATE_NEW);
+                else CheckedYaml.createMigrated(file, content);
                 return settings;
             } catch (FileAlreadyExistsException concurrent) {
-                return parse(readText(file));
+                return CheckedYaml.parse(readText(file));
+            } catch (IOException failure) {
+                if (migrated.isEmpty() || !Files.notExists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) throw failure;
+                System.getLogger("BaruSikoZako").log(System.Logger.Level.WARNING,
+                    "Could not create " + file + "; using validated legacy settings in memory", failure);
+                return settings;
             }
         }
     }
 
+    /** 仅在配置通过业务校验后，将旧版引号格式的同 schema 文件迁移为原生 YAML 标量格式 */
+    static synchronized void rewriteLegacyQuoted(Path file, Map<String, String> defaults,
+                                                 Map<String, String> validated, String header) throws IOException {
+        if (!validated.getOrDefault(SCHEMA, "").equals(defaults.getOrDefault(SCHEMA, ""))) return;
+        if (Files.notExists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        var text = readText(file);
+        if (!CheckedYaml.legacyQuoted(text)) return;
+        var merged = new LinkedHashMap<>(defaults);
+        merged.putAll(validated);
+        migrate(file, text, validated, merged, header);
+    }
+
+    static void migrate(Path file, String text, Map<String, String> original,
+                        Map<String, String> values, String header) throws IOException {
+        if (!CheckedYaml.parse(text).equals(original)) throw new IOException("Configuration changed during migration: " + file);
+        CheckedYaml.persistMigration(file, encode(values, header), text);
+    }
+
     static void change(Path file, Map<String, String> defaults, String key, String value,
                         Validator validator) throws IOException {
-        change(file, defaults, key, value, validator, UNITS_HEADER);
+        change(file, defaults, key, value, validator, UNITS_HEADER, java.util.function.Function.identity());
+    }
+
+    static void change(Path file, Map<String, String> defaults, String key, String value,
+                        Validator validator, java.util.function.Function<Map<String, String>, Map<String, String>> migrator)
+            throws IOException {
+        change(file, defaults, key, value, validator, UNITS_HEADER, migrator);
     }
 
     static synchronized void change(Path file, Map<String, String> defaults, String key, String value,
                                     Validator validator, String header) throws IOException {
+        change(file, defaults, key, value, validator, header, java.util.function.Function.identity());
+    }
+
+    static synchronized void change(Path file, Map<String, String> defaults, String key, String value,
+                                    Validator validator, String header,
+                                    java.util.function.Function<Map<String, String>, Map<String, String>> migrator)
+            throws IOException {
         if (SCHEMA.equals(key)) throw new IOException("The configuration schema is read-only");
         if (!defaults.containsKey(key)) throw new IOException("Unknown configuration key " + key);
         var settings = new LinkedHashMap<>(defaults);
-        settings.putAll(parse(readText(file)));
-        settings.put(key, value);
-        validator.validate(settings);
-        var encoded = encode(settings, header);
-        var staged = Files.createTempFile(file.getParent(), ".config-", ".yml");
+        var original = readText(file);
         try {
-            Files.write(staged, encoded);
-            Files.move(staged, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } finally {
-            Files.deleteIfExists(staged);
+            settings.putAll(migrator.apply(CheckedYaml.parse(original)));
+            settings.put(key, value);
+            validator.validate(settings);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid configuration in " + file.getFileName() + ": " + invalid.getMessage(), invalid);
         }
+        CheckedYaml.replace(file, encode(settings, header), original);
+    }
+
+    static synchronized void writeAtomically(Path file, Map<String, String> settings, String header) throws IOException {
+        CheckedYaml.replace(file, encode(settings, header), null);
     }
 
     private static byte[] encode(Map<String, String> settings, String header) throws IOException {
-        var encoded = render(settings, header).getBytes(StandardCharsets.UTF_8);
-        if (encoded.length > MAX_BYTES) throw new IOException("Configuration exceeds 16 KiB");
-        return encoded;
+        return CheckedYaml.encode(settings, header, DESCRIPTIONS);
     }
 
     private static final Map<String, String> DESCRIPTIONS = Map.ofEntries(
@@ -118,149 +148,55 @@ final class YamlSettings {
             Map.entry("query.manifestBytes", "Maximum manifest bytes for queries\n查询时清单大小上限"),
             Map.entry("level", "Zstd compression level, 1 to 9\nZstd 压缩等级，1 至 9"),
             Map.entry("compressionThreads", "Compression threads, 1 to 4\n压缩线程数量，1 至 4"),
-            Map.entry("writeMode", "Backup mode: full, incremental, differential or fixed-chunks\n备份模式，full、incremental、differential 或 fixed-chunks"),
-            Map.entry("baseline", "Full baseline UUID for differential backups\n差异备份使用的全量基线 UUID"),
-            Map.entry("maxFullBackups", "Maximum full backups to retain, 0 disables automatic deletion\n保留的全量备份上限，0 表示关闭自动删除"),
+            Map.entry("writeMode", "Backup mode: full, incremental, differential, fixed-chunks, cdc, or <traditional>_<dedup> (e.g. full_fixed-chunks)\n备份模式：full、incremental、differential、fixed-chunks、cdc，或组合形式 <传统>_<去重>（如 full_fixed-chunks）"),
+            Map.entry("gcIntervalSeconds", "Garbage collection interval in seconds (default 6h), 0 disables it\n垃圾回收间隔（默认 6h），0 表示关闭"),
+            Map.entry("retention", "Backup age retention settings\n备份时间保留策略"),
+            Map.entry("retention.maxAgeSeconds", "Automatically delete backups older than this duration, 0 disables it\n备份最长保留时间（超过此时长自动删除），0 为关闭"),
+            Map.entry("retention.strictAgeDeletion", "When false, a dependency chain is deleted only after all its dependants expire; when true, deleting an expired baseline also removes its dependants\n严格时间删除：关闭时需等待整条依赖链全部过期才删除；开启时基线过期即连带依赖一起删除"),
+            Map.entry("traditional", "Traditional backup module settings\n传统备份块配置"),
+            Map.entry("traditional.full", "Full backup settings\n全量备份配置"),
+            Map.entry("traditional.full.maxFullBackups", "Maximum full backups to retain per source, 0 disables automatic deletion\n每个备份来源可保留的全量最大数量，0 为不限制"),
+            Map.entry("traditional.incremental", "Incremental backup settings\n增量备份配置"),
+            Map.entry("traditional.incremental.maxFullBackups", "Maximum full backups to retain per source, 0 disables automatic deletion\n每个备份来源可保留的全量最大数量，0 为不限制"),
+            Map.entry("traditional.incremental.maxIncrementals", "Maximum incrementals per full backup, 0 disables this trigger\n每个全量最多增量数量，0 为不限制"),
+            Map.entry("traditional.incremental.fullThresholdPercent", "Force full when cumulative incrementals reach this percent of baseline size, 0 disables\n总增量达到基线大小的百分之多少强制全量，0 为关闭"),
+            Map.entry("traditional.incremental.fullIntervalSeconds", "Force full when baseline age exceeds this duration, 0 disables\n基线时间距现在多久强制全量，0 为关闭"),
+            Map.entry("traditional.differential", "Differential backup settings\n差异备份配置"),
+            Map.entry("traditional.differential.maxFullBackups", "Maximum full backups to retain per source, 0 disables automatic deletion\n每个备份来源可保留的全量最大数量，0 为不限制"),
+            Map.entry("traditional.differential.maxDifferentials", "Maximum differentials per full backup, 0 disables this trigger\n每个全量最多差异数量，0 为不限制"),
+            Map.entry("traditional.differential.fullThresholdPercent", "Force full when differential reaches this percent of baseline size, 0 disables\n差异达到基线大小的百分之多少强制全量，0 为关闭"),
+            Map.entry("traditional.differential.fullIntervalSeconds", "Force full when baseline age exceeds this duration, 0 disables\n基线时间距现在多久强制全量，0 为关闭"),
+            Map.entry("traditional.differential.baseline", "Optional fixed full baseline UUID for differential backups; empty selects latest full automatically\n差异备份可选固定全量基线 UUID；留空则自动选择最新全量"),
+            Map.entry("dedup", "Deduplicated snapshot module settings\n去重快照块配置"),
+            Map.entry("dedup.isolatePools", "Store fixed-chunks and cdc blocks in separate subdirectories instead of sharing one pool\n将 fixed-chunks 与 cdc 的数据块池分目录隔离存放，关闭时共用同一数据块池"),
+            Map.entry("dedup.verifyExistingOnWrite", "Decompress and re-verify existing blocks on dedup hit during backup (slower; full checks are always done by verify)\n写入命中已有去重块时是否重新解压校验（开启会明显降低速度；完整校验可随时用 verify 执行）"),
+            Map.entry("dedup.fixed-chunks", "Fixed-size chunk deduplication settings\n固定分块配置"),
+            Map.entry("dedup.fixed-chunks.maxFullBackups", "Maximum full backups to retain per source, 0 disables automatic deletion\n每个备份来源可保留的全量最大数量，0 为不限制"),
+            Map.entry("dedup.fixed-chunks.chunkSize", "Fixed chunk size (default 256KB)\n数据块大小（默认 256KB）"),
+            Map.entry("dedup.fixed-chunks.deduplication", "Enable duplicate chunk detection and sharing\n重复数据块检测"),
+            Map.entry("dedup.fixed-chunks.hashAlgorithm", "Chunk hash algorithm: SHA-256, SHA-512, SHA3-256\n数据块哈希算法：SHA-256、SHA-512、SHA3-256"),
+            Map.entry("dedup.fixed-chunks.independentManifest", "Write a self-contained manifest per snapshot\n每个快照独立清单"),
+            Map.entry("dedup.fixed-chunks.cleanUnreferenced", "Clean unreferenced chunks during GC\n未引用数据块清理"),
+            Map.entry("dedup.fixed-chunks.blockRetentionSeconds", "Retention starts when GC first finds a block unreferenced; 0 allows immediate deletion. Shared pools use the longer duration.\n保留期从 GC 首次发现块无引用开始，0 允许立即清理。共享池采用两种模式中较长的保留期。"),
+            Map.entry("dedup.fixed-chunks.storageLimitBytes", "Maximum logical bytes of committed snapshot files and both shared block stores, 0 disables. Temporary files and removed snapshots awaiting cleanup are excluded.\n已提交快照文件及两个共享块存储目录的逻辑字节数上限，0 为不限制。临时文件和待清理的已删除快照不计入。"),
+            Map.entry("dedup.fixed-chunks.fullIntervalSeconds", "Force full when baseline age exceeds this duration, 0 disables\n基线时间距现在多久强制全量，0 为关闭"),
+            Map.entry("dedup.cdc", "Content-defined chunking (FastCDC) settings\n可变分块（CDC）配置"),
+            Map.entry("dedup.cdc.maxFullBackups", "Maximum full backups to retain per source, 0 disables automatic deletion\n每个备份来源可保留的全量最大数量，0 为不限制"),
+            Map.entry("dedup.cdc.minChunkSize", "Minimum CDC chunk size (default 64KB)\n最小数据块大小（默认 64KB）"),
+            Map.entry("dedup.cdc.avgChunkSize", "Average CDC chunk size (default 256KB)\n平均数据块大小（默认 256KB）"),
+            Map.entry("dedup.cdc.maxChunkSize", "Maximum CDC chunk size (default 1MB)\n最大数据块大小（默认 1MB）"),
+            Map.entry("dedup.cdc.deduplication", "Enable duplicate chunk detection and sharing\n重复数据块检测"),
+            Map.entry("dedup.cdc.hashAlgorithm", "Chunk hash algorithm: SHA-256, SHA-512, SHA3-256\n数据块哈希算法：SHA-256、SHA-512、SHA3-256"),
+            Map.entry("dedup.cdc.independentManifest", "Write a self-contained manifest per snapshot\n每个快照独立清单"),
+            Map.entry("dedup.cdc.cleanUnreferenced", "Clean unreferenced chunks during GC\n未引用数据块清理"),
+            Map.entry("dedup.cdc.blockRetentionSeconds", "Retention starts when GC first finds a block unreferenced; 0 allows immediate deletion. Shared pools use the longer duration.\n保留期从 GC 首次发现块无引用开始，0 允许立即清理。共享池采用两种模式中较长的保留期。"),
+            Map.entry("dedup.cdc.storageLimitBytes", "Maximum logical bytes of committed snapshot files and both shared block stores, 0 disables. Temporary files and removed snapshots awaiting cleanup are excluded.\n已提交快照文件及两个共享块存储目录的逻辑字节数上限，0 为不限制。临时文件和待清理的已删除快照不计入。"),
+            Map.entry("dedup.cdc.fullIntervalSeconds", "Force full when baseline age exceeds this duration, 0 disables\n基线时间距现在多久强制全量，0 为关闭"),
             Map.entry("recovery.keepAfterRecovery", "Keep the displaced world after restoring a recovery point\n从恢复点恢复后保留原世界"),
-            Map.entry("recovery.keepAfterRollback", "Keep the displaced world after rolling back a backup\n从备份回滚后保留原世界"),
-            Map.entry("maxIncrementals", "Maximum consecutive incrementals, 0 disables this trigger\n连续增量次数上限，0 表示关闭此条件"),
-            Map.entry("fullThresholdPercent", "Cumulative incremental size percentage, 0 disables this trigger\n累计增量大小百分比上限，0 表示关闭此条件"),
-            Map.entry("fullIntervalSeconds", "Maximum full baseline age in seconds, 0 disables this trigger\n全量基线最长使用时间，0 表示关闭此条件"),
-            Map.entry("gcIntervalSeconds", "Garbage collection interval in seconds, 0 disables it\n垃圾回收间隔，0 表示关闭")
+            Map.entry("recovery.keepAfterRollback", "Keep the displaced world after rolling back a backup\n从备份回滚后保留原世界")
     );
 
-    private static final class ConfigNode {
-        final Map<String, ConfigNode> children = new LinkedHashMap<>();
-        String value;
-    }
-
-    private static ConfigNode expand(Map<String, String> settings) throws IOException {
-        var root = new ConfigNode();
-        for (var entry : settings.entrySet()) {
-            var path = entry.getKey();
-            if (path == null || entry.getValue() == null) throw new IOException("Null configuration key or value");
-            var parts = path.split("\\.", -1);
-            var current = root;
-            for (var part : parts) {
-                if (part.isEmpty()) throw new IOException("Invalid configuration path: " + path);
-                if (current.value != null) throw new IOException("Conflicting configuration path: " + path);
-                current = current.children.computeIfAbsent(part, ignored -> new ConfigNode());
-            }
-            if (!current.children.isEmpty() || current.value != null)
-                throw new IOException("Conflicting configuration path: " + path);
-            current.value = entry.getValue();
-        }
-        return root;
-    }
-
-    private static String render(Map<String, String> settings, String header) throws IOException {
-        var output = new StringBuilder(header);
-        var options = new org.yaml.snakeyaml.DumperOptions();
-        options.setDefaultScalarStyle(org.yaml.snakeyaml.DumperOptions.ScalarStyle.DOUBLE_QUOTED);
-        options.setSplitLines(false);
-        var yaml = new Yaml(options);
-        var root = expand(settings);
-        // schema 始终写在最开头
-        var schema = root.children.remove(SCHEMA);
-        if (schema != null) {
-            var ordered = new LinkedHashMap<String, ConfigNode>();
-            ordered.put(SCHEMA, schema);
-            ordered.putAll(root.children);
-            root.children.clear();
-            root.children.putAll(ordered);
-        }
-        renderMapping(output, root, yaml, "", 0);
-        if (settings.isEmpty()) output.append("{}\n");
-        return output.toString();
-    }
-
-    private static void renderMapping(StringBuilder output, ConfigNode parent, Yaml yaml, String prefix, int depth) {
-        var indent = "  ".repeat(depth);
-        for (var entry : parent.children.entrySet()) {
-            var key = entry.getKey();
-            var node = entry.getValue();
-            var path = prefix.isEmpty() ? key : prefix + "." + key;
-            // Keep unusually deep legacy paths dotted at the nesting limit.
-            if (node.value == null && depth >= MAX_DEPTH - 1) {
-                renderFlat(output, node, yaml, prefix, key, indent);
-                continue;
-            }
-            appendDescription(output, path, indent);
-            if (node.value == null) {
-                output.append(indent).append(scalarKey(yaml, key)).append(":\n");
-                renderMapping(output, node, yaml, path, depth + 1);
-            } else {
-                appendValue(output, yaml, key, node.value, indent);
-            }
-        }
-    }
-
-    private static void renderFlat(StringBuilder output, ConfigNode node, Yaml yaml,
-                                   String prefix, String key, String indent) {
-        if (node.value != null) {
-            appendDescription(output, prefix.isEmpty() ? key : prefix + "." + key, indent);
-            appendValue(output, yaml, key, node.value, indent);
-        } else {
-            node.children.forEach((part, child) -> renderFlat(output, child, yaml, prefix, key + "." + part, indent));
-        }
-    }
-
-    private static String scalarKey(Yaml yaml, String key) {
-        if (key.matches("[A-Za-z_][A-Za-z0-9_.-]*") && !key.matches("(?i)true|false|yes|no|on|off|null|y|n")) return key;
-        return yaml.dump(key).stripTrailing();
-    }
-
-    private static void appendDescription(StringBuilder output, String path, String indent) {
-        var description = DESCRIPTIONS.get(path);
-        if (description != null) description.lines().forEach(line -> output.append(indent).append("# ").append(line).append('\n'));
-    }
-
-    private static void appendValue(StringBuilder output, Yaml yaml, String key, String value, String indent) {
-        output.append(indent).append(scalarKey(yaml, key)).append(": ")
-                .append(yaml.dump(value).stripTrailing()).append("\n\n");
-    }
-
     static String readText(Path file) throws IOException {
-        try (var stream = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            var content = stream.readNBytes(MAX_BYTES + 1);
-            if (content.length > MAX_BYTES) throw new IOException("Configuration exceeds 16 KiB");
-            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(content)).toString();
-        }
-    }
-
-    private static Map<String, String> parse(String text) throws IOException {
-        var options = new LoaderOptions();
-        options.setAllowDuplicateKeys(false);
-        options.setMaxAliasesForCollections(0);
-        options.setNestingDepthLimit(MAX_DEPTH);
-        options.setCodePointLimit(MAX_BYTES);
-        try {
-            Object loaded = new Yaml(new SafeConstructor(options)).load(text);
-            if (!(loaded instanceof Map<?, ?> fields)) throw new IOException("Expected a YAML configuration mapping");
-            var values = new LinkedHashMap<String, String>();
-            flatten(fields, "", values);
-            expand(values);
-            return values;
-        } catch (YAMLException invalid) {
-            throw new IOException("Invalid YAML configuration", invalid);
-        }
-    }
-
-    private static void flatten(Map<?, ?> fields, String prefix, Map<String, String> values) throws IOException {
-        for (var field : fields.entrySet()) {
-            if (!(field.getKey() instanceof String key) || key.isEmpty())
-                throw new IOException("Expected non-empty string configuration keys");
-            var path = prefix.isEmpty() ? key : prefix + "." + key;
-            var value = field.getValue();
-            if (value instanceof Map<?, ?> nested) {
-                if (nested.isEmpty()) throw new IOException("Empty configuration mapping: " + path);
-                flatten(nested, path, values);
-            } else {
-                if (!(value instanceof String || value instanceof Integer || value instanceof Long || value instanceof Boolean))
-                    throw new IOException("Expected scalar YAML configuration value: " + path);
-                if (values.putIfAbsent(path, value.toString()) != null)
-                    throw new IOException("Duplicate configuration key: " + path);
-            }
-        }
+        return CheckedYaml.readText(file);
     }
 }

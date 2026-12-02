@@ -12,6 +12,7 @@ import io.github.zct_studio.barusikozako.api.BackupService.LogLevel;
 import io.github.zct_studio.barusikozako.api.BackupService.MessageTarget;
 import io.github.zct_studio.barusikozako.api.BackupService.Page;
 import io.github.zct_studio.barusikozako.api.BackupService.PageRequest;
+import io.github.zct_studio.barusikozako.api.BackupService.Rejection;
 import io.github.zct_studio.barusikozako.api.BackupService.RepositoryInfo;
 import io.github.zct_studio.barusikozako.api.BackupService.ServiceStatus;
 import io.github.zct_studio.barusikozako.api.BackupService.SnapshotInfo;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.OptionalLong;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -137,13 +139,23 @@ public final class BackupApiHost implements AutoCloseable {
 
         /** 平台内部命令的通知入口，回调只能投递消息，不可阻塞 */
         public BackupService.Submission submit(BackupRequest request, Consumer<List<String>> ignoreNotice) {
-            return service.submit(request, ignoreNotice, Optional.empty(), true);
+            return service.submit(request, ignoreNotice, Optional.empty(), false, Set.of());
         }
 
         /** 平台内部命令入口，附带操作人以便任务列表展示 */
         public BackupService.Submission submit(BackupRequest request, Consumer<List<String>> ignoreNotice,
                                                Optional<BackupService.BackupOperator> operator) {
-            return service.submit(request, ignoreNotice, operator, true);
+            return service.submit(request, ignoreNotice, operator, false, Set.of());
+        }
+
+        /** 二次确认后的基线级联删除入口，仅允许删除预览确认时的精确快照集合 */
+        public BackupService.Submission submitConfirmedDelete(BackupRequest.Delete request,
+                                                              Set<String> confirmedSnapshots,
+                                                              Optional<BackupService.BackupOperator> operator) {
+            var expected = Set.copyOf(confirmedSnapshots);
+            if (!expected.contains(request.snapshot().snapshotId()))
+                return new BackupService.Submission.Rejected(Rejection.INVALID_REQUEST);
+            return service.submit(request, ignored -> {}, operator, true, expected);
         }
 
         @Override
@@ -193,16 +205,17 @@ public final class BackupApiHost implements AutoCloseable {
 
         @Override
         public Submission submit(BackupRequest request) {
-            return submit(request, ignored -> {}, Optional.empty(), false);
+            return submit(request, ignored -> {}, Optional.empty(), false, Set.of());
         }
 
         @Override
         public Submission submit(BackupRequest request, Optional<BackupService.BackupOperator> operator) {
-            return submit(request, ignored -> {}, operator, false);
+            return submit(request, ignored -> {}, operator, false, Set.of());
         }
 
         private Submission submit(BackupRequest request, Consumer<List<String>> ignoreNotice,
-                                  Optional<BackupService.BackupOperator> operator, boolean platformCommand) {
+                                  Optional<BackupService.BackupOperator> operator,
+                                  boolean allowDependent, Set<String> confirmedSnapshots) {
             Objects.requireNonNull(request);
             if (closed) return new Submission.Rejected(Rejection.UNAVAILABLE);
             if (!access.maySubmit(request)) return new Submission.Rejected(Rejection.NOT_AUTHORIZED);
@@ -215,7 +228,8 @@ public final class BackupApiHost implements AutoCloseable {
                 @Override public void progress(long bytes, OptionalLong total) { control.progress(bytes, total); }
                 @Override public boolean mayContinue() { return control.mayContinue(); }
                 @Override public boolean beginCommit() { return control.beginCommit(); }
-                @Override public boolean allowDependentDeletion() { return platformCommand; }
+                @Override public boolean allowDependentDeletion() { return allowDependent; }
+                @Override public Set<String> confirmedDependentSnapshots() { return confirmedSnapshots; }
                 @Override public void ignoreRules(List<String> rules) {
                     try {
                         ignoreNotice.accept(rules);
@@ -565,6 +579,7 @@ public final class BackupApiHost implements AutoCloseable {
         boolean mayContinue();
         boolean beginCommit();
         default boolean allowDependentDeletion() { return false; }
+        default Set<String> confirmedDependentSnapshots() { return Set.of(); }
         default void ignoreRules(List<String> rules) {}
     }
 

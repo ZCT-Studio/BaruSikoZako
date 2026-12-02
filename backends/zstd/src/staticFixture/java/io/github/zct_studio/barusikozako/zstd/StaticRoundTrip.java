@@ -40,6 +40,10 @@ public final class StaticRoundTrip {
             exerciseChainLimit(work);
             exerciseEarlyRollover(work, "size", new ZstdRepository.Rollover(0, 75, 0), 2);
             exerciseEarlyRollover(work, "time", new ZstdRepository.Rollover(8, 0, 60), 61);
+            exerciseModularConfigAndDedup(work);
+            exerciseDifferentialRollover(work);
+            exerciseBlockRetentionPools(work);
+            DedupCommitChecks.exercise(work);
             exerciseLiveCopy(work);
         } finally {
             try (var paths = Files.walk(work)) {
@@ -499,7 +503,8 @@ public final class StaticRoundTrip {
             expectFailure(() -> repository.collectUnreferencedBlocks(100, 1 << 20, () -> {}));
             require(blocks(repositoryPath).size() == 6, "invalid mark phase reclaimed blocks");
             Files.write(index, validIndex);
-            expectFailure(() -> repository.collectUnreferencedBlocks(1, 1 << 20, () -> {}));
+            require(repository.collectUnreferencedBlocks(1, 1 << 20, () -> {}) == 0,
+                "legacy collection must skip an exhausted unique block budget");
             require(blocks(repositoryPath).size() == 6, "incomplete mark phase reclaimed blocks");
             repository.deleteIndependentSnapshot(first.id(), () -> {});
             expectFailure(() -> repository.collectUnreferencedBlocks(100, 1 << 20, () -> {
@@ -797,5 +802,436 @@ public final class StaticRoundTrip {
 
         @Override
         public void close() {}
+    }
+
+    private static void exerciseModularConfigAndDedup(Path work) throws IOException {
+        // 1. 验证 schema 2 默认值与 schema 1 -> 2 自动迁移
+        var provider = new ZstdProvider();
+        var defaults = provider.defaults();
+        require("2".equals(defaults.get("schema")), "expected schema 2");
+        require("incremental".equals(defaults.get("writeMode")), "default writeMode must be incremental");
+        require("80".equals(defaults.get("traditional.differential.fullThresholdPercent")), "differential threshold default must be 80");
+        require("6h".equals(defaults.get("gcIntervalSeconds")), "default gcIntervalSeconds must be 6h");
+        require("0".equals(defaults.get("retention.maxAgeSeconds")), "default retention.maxAgeSeconds must be 0");
+        require("false".equals(defaults.get("retention.strictAgeDeletion")), "default retention.strictAgeDeletion must be false");
+        require("256KB".equals(defaults.get("dedup.fixed-chunks.chunkSize")), "fixed-chunks default size must be 256KB");
+        require("SHA-256".equals(defaults.get("dedup.fixed-chunks.hashAlgorithm")), "fixed-chunks hash default must be SHA-256");
+        require("true".equals(defaults.get("dedup.fixed-chunks.deduplication")), "dedup default must be true");
+        require("true".equals(defaults.get("dedup.fixed-chunks.independentManifest")), "independentManifest default must be true");
+        require("true".equals(defaults.get("dedup.fixed-chunks.cleanUnreferenced")), "cleanUnreferenced default must be true");
+        require("64KB".equals(defaults.get("dedup.cdc.minChunkSize")), "cdc minChunkSize default must be 64KB");
+        require("256KB".equals(defaults.get("dedup.cdc.avgChunkSize")), "cdc avgChunkSize default must be 256KB");
+        require("1MB".equals(defaults.get("dedup.cdc.maxChunkSize")), "cdc maxChunkSize default must be 1MB");
+        var legacy = java.util.Map.of(
+            "schema", "1", "writeMode", "fixed-chunks-preview", "maxFullBackups", "5",
+            "maxIncrementals", "12", "fullThresholdPercent", "60", "fullIntervalSeconds", "3600");
+        var migrated = provider.migrate(legacy);
+        require("2".equals(migrated.get("schema")), "migrated schema must be 2");
+        require("fixed-chunks".equals(migrated.get("writeMode")), "legacy preview mode must migrate to fixed-chunks");
+        require("5".equals(migrated.get("traditional.full.maxFullBackups")), "legacy maxFullBackups not migrated");
+        require("12".equals(migrated.get("traditional.incremental.maxIncrementals")), "legacy maxIncrementals not migrated");
+        require("60".equals(migrated.get("traditional.incremental.fullThresholdPercent")), "legacy fullThresholdPercent not migrated");
+        require("3600".equals(migrated.get("dedup.cdc.fullIntervalSeconds")), "legacy fullIntervalSeconds not migrated");
+        var configured = provider.configure(migrated);
+        require(configured.maxFullBackups("FULL_FIXED_CHUNKS") == 5, "maxFullBackups(FULL_FIXED_CHUNKS) mismatch");
+        require(configured.supports("CDC") && configured.supports("FULL_FIXED_CHUNKS")
+            && configured.supports("INCREMENTAL_CDC") && configured.supports("DIFFERENTIAL_FIXED_CHUNKS"),
+            "missing combined/cdc operation support");
+
+        // 2. 验证 full_fixed-chunks、incremental_fixed-chunks（独立清单与覆盖清单）、differential_fixed-chunks 与 SHA-512
+        var repoPath = Files.createDirectory(work.resolve("modular-dedup-repo"));
+        var source = Files.createDirectory(work.resolve("modular-dedup-source"));
+        var stage = Files.createDirectory(work.resolve("modular-dedup-stage"));
+        byte[] data = new byte[120 * 1024];
+        new Random(777).nextBytes(data);
+        Files.write(source.resolve("world.dat"), data);
+        Files.writeString(source.resolve("note.txt"), "v1");
+        var engine = new BackupEngine();
+        var budget = new StagedDirectoryView.CopyBudget(8L << 20, 100, 32);
+
+        var cfg = new java.util.LinkedHashMap<>(defaults);
+        cfg.put("dedup.fixed-chunks.chunkSize", "16KiB");
+        cfg.put("dedup.fixed-chunks.hashAlgorithm", "SHA-512");
+        cfg.put("traditional.incremental.maxIncrementals", "2");
+        var settings = provider.configure(cfg);
+
+        var s1 = new Snapshot(UUID.randomUUID(), Instant.now(), "modular-world");
+        long s1Archive;
+        try (var repo = settings.open(repoPath, ignored -> {}, "FULL_FIXED_CHUNKS", null)) {
+            engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}), repo, s1, UUID.randomUUID(), LIMITS);
+            s1Archive = repo.archiveBytes(s1.id()).orElseThrow();
+            require(s1Archive > 10_000, "full_fixed-chunks archiveBytes should reflect newly written chunks");
+            repo.recordStats(s1.id(), java.time.Duration.ofMillis(42), data.length + 2L);
+            require(repo.archiveBytes(s1.id()).orElseThrow() == s1Archive, "recordStats must preserve dedup archiveBytes");
+            require(engine.verify(repo, s1.id(), LIMITS).entries() == 2, "full_fixed-chunks verify failed");
+            var listed = repo.snapshots(Optional.empty(), 10, 1 << 20).entries();
+            require(listed.size() == 1 && listed.get(0).stats().orElseThrow().layout() == Snapshot.Layout.FULL_FIXED_CHUNKS
+                && listed.get(0).stats().orElseThrow().archiveBytes().orElse(-1) == s1Archive,
+                "full_fixed-chunks layout and archiveBytes not recorded");
+        }
+
+        // incremental_fixed-chunks (independentManifest = true)
+        Files.writeString(source.resolve("note.txt"), "v2-updated");
+        var s2 = new Snapshot(UUID.randomUUID(), s1.createdAt().plusSeconds(1), "modular-world");
+        try (var repo = settings.open(repoPath, ignored -> {}, "INCREMENTAL_FIXED_CHUNKS", null)) {
+            engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}), repo, s2, UUID.randomUUID(), LIMITS);
+            long s2Archive = repo.archiveBytes(s2.id()).orElseThrow();
+            require(s2Archive > 0 && s2Archive < s1Archive / 2,
+                "incremental_fixed-chunks archiveBytes should only count newly written bytes");
+            require(engine.verify(repo, s2.id(), LIMITS).entries() == 2, "incremental_fixed-chunks independent verify failed");
+            var restored = engine.prepareRestore(repo, s2.id(), LIMITS, stage);
+            require("v2-updated".equals(Files.readString(restored.resolve("note.txt"))), "incremental_fixed-chunks restore mismatch");
+            require(Files.mismatch(source.resolve("world.dat"), restored.resolve("world.dat")) == -1, "world.dat mismatch");
+        }
+
+        // incremental_fixed-chunks (independentManifest = false -> overlay sidecars)
+        var overlayCfg = new java.util.LinkedHashMap<>(cfg);
+        overlayCfg.put("dedup.fixed-chunks.independentManifest", "false");
+        var overlaySettings = provider.configure(overlayCfg);
+        Files.writeString(source.resolve("note.txt"), "v3-overlay");
+        var s3 = new Snapshot(UUID.randomUUID(), s2.createdAt().plusSeconds(1), "modular-world");
+        try (var repo = overlaySettings.open(repoPath, ignored -> {}, "INCREMENTAL_FIXED_CHUNKS", null)) {
+            engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}), repo, s3, UUID.randomUUID(), LIMITS);
+            require(Files.exists(repoPath.resolve("snapshots").resolve(ZstdRepository.directoryName(s3))
+                .resolve(ZstdOverlay.INHERITED)), "overlay independentManifest=false should write inherited.jsonl");
+            require(engine.verify(repo, s3.id(), LIMITS).entries() == 2, "incremental_fixed-chunks overlay verify failed");
+            var restored = engine.prepareRestore(repo, s3.id(), LIMITS, stage);
+            require("v3-overlay".equals(Files.readString(restored.resolve("note.txt"))), "overlay restore mismatch");
+        }
+
+        // 3. 验证 FastCDC 与插入前缀偏移后的去重复用、SHA3-256、以及非去重本地块
+        var cdcRepo = Files.createDirectory(work.resolve("cdc-repo"));
+        var cdcSource = Files.createDirectory(work.resolve("cdc-source"));
+        var cdcStage = Files.createDirectory(work.resolve("cdc-stage"));
+        byte[] payload = new byte[200 * 1024];
+        new Random(999).nextBytes(payload);
+        Files.write(cdcSource.resolve("chunked.bin"), payload);
+        var cdcCfg = new java.util.LinkedHashMap<>(defaults);
+        cdcCfg.put("dedup.cdc.minChunkSize", "4KiB");
+        cdcCfg.put("dedup.cdc.avgChunkSize", "16KiB");
+        cdcCfg.put("dedup.cdc.maxChunkSize", "64KiB");
+        cdcCfg.put("dedup.cdc.hashAlgorithm", "SHA3-256");
+        var cdcSettings = provider.configure(cdcCfg);
+
+        var c1 = new Snapshot(UUID.randomUUID(), Instant.now(), "cdc-world");
+        long blocksAfterFirst;
+        try (var repo = cdcSettings.open(cdcRepo, ignored -> {}, "CDC", null)) {
+            engine.backup(StagedDirectoryView.copy(cdcSource, cdcStage, budget, () -> {}), repo, c1, UUID.randomUUID(), LIMITS);
+            require(engine.verify(repo, c1.id(), LIMITS).bytes() == payload.length, "CDC verify failed");
+            try (var walk = Files.walk(cdcRepo.resolve("blocks-v4"))) {
+                blocksAfterFirst = walk.filter(Files::isRegularFile).count();
+            }
+            require(blocksAfterFirst >= 3, "CDC did not split payload into multiple chunks");
+        }
+        // 在文件开头插入 123 字节（固定分块会全部失配，FastCDC 应复用绝大部分后续块）
+        byte[] shifted = new byte[123 + payload.length];
+        byte[] prefix = new byte[123];
+        new Random(123).nextBytes(prefix);
+        System.arraycopy(prefix, 0, shifted, 0, prefix.length);
+        System.arraycopy(payload, 0, shifted, 123, payload.length);
+        Files.write(cdcSource.resolve("chunked.bin"), shifted);
+        var c2 = new Snapshot(UUID.randomUUID(), c1.createdAt().plusSeconds(1), "cdc-world");
+        try (var repo = cdcSettings.open(cdcRepo, ignored -> {}, "FULL_CDC", null)) {
+            engine.backup(StagedDirectoryView.copy(cdcSource, cdcStage, budget, () -> {}), repo, c2, UUID.randomUUID(), LIMITS);
+            require(engine.verify(repo, c2.id(), LIMITS).bytes() == shifted.length, "CDC shifted verify failed");
+            long blocksAfterSecond;
+            try (var walk = Files.walk(cdcRepo.resolve("blocks-v4"))) {
+                blocksAfterSecond = walk.filter(Files::isRegularFile).count();
+            }
+            require(blocksAfterSecond < blocksAfterFirst * 2, "FastCDC did not deduplicate shifted content");
+            var restored = engine.prepareRestore(repo, c2.id(), LIMITS, cdcStage);
+            require(Files.mismatch(cdcSource.resolve("chunked.bin"), restored.resolve("chunked.bin")) == -1,
+                "CDC restore mismatch");
+        }
+
+        // 非去重模式（deduplication=false）与存储空间上限（storageLimitBytes）
+        var noDedupCfg = new java.util.LinkedHashMap<>(cdcCfg);
+        noDedupCfg.put("dedup.cdc.deduplication", "false");
+        var noDedupSettings = provider.configure(noDedupCfg);
+        var c3 = new Snapshot(UUID.randomUUID(), c2.createdAt().plusSeconds(1), "cdc-world");
+        try (var repo = noDedupSettings.open(cdcRepo, ignored -> {}, "CDC", null)) {
+            engine.backup(StagedDirectoryView.copy(cdcSource, cdcStage, budget, () -> {}), repo, c3, UUID.randomUUID(), LIMITS);
+            require(Files.isDirectory(cdcRepo.resolve("snapshots").resolve(ZstdRepository.directoryName(c3))
+                .resolve("blocks")), "deduplication=false must write snapshot-local blocks");
+            require(engine.verify(repo, c3.id(), LIMITS).bytes() == shifted.length, "non-dedup verify failed");
+        }
+        var tinyLimitCfg = new java.util.LinkedHashMap<>(cdcCfg);
+        tinyLimitCfg.put("dedup.cdc.storageLimitBytes", "1KB");
+        var tinySettings = provider.configure(tinyLimitCfg);
+        var c4 = new Snapshot(UUID.randomUUID(), c3.createdAt().plusSeconds(1), "cdc-world");
+        var extraSource = Files.createDirectories(cdcSource.getParent().resolve("cdc-overlimit"));
+        byte[] uniqueData = new byte[128 * 1024];
+        new java.util.Random(42L).nextBytes(uniqueData);
+        Files.write(extraSource.resolve("unique.bin"), uniqueData);
+        long blocksBeforeReject;
+        try (var stream = Files.walk(cdcRepo.resolve("blocks-v4"))) {
+            blocksBeforeReject = stream.filter(Files::isRegularFile).count();
+        }
+        try (var repo = tinySettings.open(cdcRepo, ignored -> {}, "CDC", null)) {
+            expectFailure(() -> engine.backup(StagedDirectoryView.copy(extraSource, cdcStage, budget, () -> {}),
+                repo, c4, UUID.randomUUID(), LIMITS));
+        }
+        long blocksAfterReject;
+        try (var stream = Files.walk(cdcRepo.resolve("blocks-v4"))) {
+            blocksAfterReject = stream.filter(Files::isRegularFile).count();
+        }
+        require(blocksAfterReject == blocksBeforeReject,
+            "rejected storageLimitBytes backup must roll back newly created blocks");
+
+        // 验证 blockRetentionSeconds 阻止刚删除快照的块被立即回收
+        var retainCfg = new java.util.LinkedHashMap<>(cdcCfg);
+        retainCfg.put("dedup.cdc.blockRetentionSeconds", "3600");
+        var retainSettings = provider.configure(retainCfg);
+        try (var repo = retainSettings.open(cdcRepo, ignored -> {}, "CDC", null)) {
+            try (var files = Files.walk(cdcRepo.resolve("blocks-v4"))) {
+                for (var block : files.filter(Files::isRegularFile).toList())
+                    Files.setLastModifiedTime(block, java.nio.file.attribute.FileTime.from(Instant.now().minusSeconds(7200)));
+            }
+            repo.deleteIndependentSnapshot(c1.id(), () -> {}, () -> {});
+            require(repo.collectUnreferencedBlocks(1, 1 << 20, () -> {}) == 0,
+                "block collection must yield on a low unique block budget");
+            for (var result : java.util.List.of(
+                    repo.collectUnreferencedBlocksResult(1, 1 << 20, true, () -> {}),
+                    repo.collectUnreferencedBlocksResult(100_000, 1, true, () -> {}))) {
+                require(result.status() == io.github.zct_studio.barusikozako.backend.ManagedRepository
+                    .BlockCollectionStatus.SKIPPED_MARK_BUDGET && result.reclaimedBytes() == 0,
+                    "budget exhaustion must be distinct from an empty sweep");
+            }
+            require(repo.collectUnreferencedBlocks(100_000, 1, () -> {}) == 0,
+                "block collection must yield on a low metadata byte budget");
+            require(engine.verify(repo, c2.id(), LIMITS).bytes() == shifted.length, "GC budget damaged a live snapshot");
+            long reclaimed = repo.collectUnreferencedBlocks(100_000, 1 << 20, () -> {});
+            require(reclaimed == 0, "blockRetentionSeconds should retain recently unreferenced blocks");
+        }
+        try (var repo = cdcSettings.open(cdcRepo, ignored -> {}, "CDC", null)) {
+            long reclaimed = repo.collectUnreferencedBlocks(100_000, 1 << 20, () -> {});
+            require(reclaimed > 0, "GC with blockRetentionSeconds=0 should reclaim unreferenced v4 blocks");
+            repo.deleteIndependentSnapshot(c2.id(), () -> {}, () -> {});
+            require(Files.exists(cdcRepo.resolve("blocks-v4")), "blocks-v4 should remain while c3 still exists");
+        }
+        try (var repo = retainSettings.open(cdcRepo, ignored -> {}, "CDC", null)) {
+            repo.deleteIndependentSnapshot(c3.id(), () -> {}, () -> {});
+            var markerSuffix = ".zst.unreferenced";
+            java.util.List<Path> markers;
+            try (var walk = Files.walk(cdcRepo.resolve("blocks-v4"))) {
+                markers = walk.filter(path -> path.toString().endsWith(markerSuffix)).toList();
+            }
+            require(!markers.isEmpty(), "deleting the last snapshot must retain orphan blocks");
+            for (var marker : markers) {
+                Files.setLastModifiedTime(marker, java.nio.file.attribute.FileTime.from(Instant.now().minusSeconds(7200)));
+            }
+            var reused = new Snapshot(UUID.randomUUID(), c3.createdAt().plusSeconds(1), "cdc-world");
+            engine.backup(StagedDirectoryView.copy(cdcSource, cdcStage, budget, () -> {}),
+                repo, reused, UUID.randomUUID(), LIMITS);
+            require(markers.stream().allMatch(Files::notExists), "committing a new reference must reset old orphan timers");
+            repo.deleteIndependentSnapshot(reused.id(), () -> {}, () -> {});
+            require(repo.collectUnreferencedBlocks(100_000, 1 << 20, () -> {}) == 0,
+                "blocks must complete another retention period after being referenced again");
+        }
+        try (var repo = cdcSettings.open(cdcRepo, ignored -> {}, "CDC", null)) {
+            require(repo.collectUnreferencedBlocks(100_000, 1 << 20, () -> {}) > 0,
+                "zero retention must reclaim blocks left after the final snapshot was deleted");
+        }
+
+        // 验证 dedup.isolatePools=true 将 fixed-chunks 与 cdc 隔离至各自子目录且可正常校验和 GC
+        var isoCfg = new java.util.LinkedHashMap<>(cdcCfg);
+        isoCfg.put("dedup.isolatePools", "true");
+        isoCfg.put("dedup.fixed-chunks.chunkSize", "16KiB");
+        var isoSettings = provider.configure(isoCfg);
+        var isoRepo = Files.createDirectory(work.resolve("iso-dedup-repo"));
+        var iso1 = new Snapshot(UUID.randomUUID(), Instant.now(), "iso-world");
+        var iso2 = new Snapshot(UUID.randomUUID(), iso1.createdAt().plusSeconds(1), "iso-world");
+        try (var repo = isoSettings.open(isoRepo, ignored -> {}, "FIXED_CHUNKS", null)) {
+            engine.backup(StagedDirectoryView.copy(cdcSource, cdcStage, budget, () -> {}), repo, iso1, UUID.randomUUID(), LIMITS);
+            require(Files.isDirectory(isoRepo.resolve("blocks-v4/fixed-chunks")), "isolated fixed-chunks pool missing");
+            require(engine.verify(repo, iso1.id(), LIMITS).bytes() == shifted.length, "isolated fixed-chunks verify failed");
+        }
+        try (var repo = isoSettings.open(isoRepo, ignored -> {}, "CDC", null)) {
+            engine.backup(StagedDirectoryView.copy(cdcSource, cdcStage, budget, () -> {}), repo, iso2, UUID.randomUUID(), LIMITS);
+            require(Files.isDirectory(isoRepo.resolve("blocks-v4/cdc")), "isolated cdc pool missing");
+            require(engine.verify(repo, iso2.id(), LIMITS).bytes() == shifted.length, "isolated cdc verify failed");
+            repo.deleteIndependentSnapshot(iso1.id(), () -> {}, () -> {});
+            require(repo.collectUnreferencedBlocks(100_000, 1 << 20, () -> {}) > 0, "isolated pool GC failed");
+            require(engine.verify(repo, iso2.id(), LIMITS).bytes() == shifted.length, "isolated pool GC damaged cdc snapshot");
+        }
+        // 验证按池粒度 cleanUnreferenced=false 与手动 forceSweep=true
+        var noAutoCleanCfg = new java.util.LinkedHashMap<>(isoCfg);
+        noAutoCleanCfg.put("dedup.fixed-chunks.cleanUnreferenced", "false");
+        var noAutoCleanSettings = provider.configure(noAutoCleanCfg);
+        var iso3 = new Snapshot(UUID.randomUUID(), iso2.createdAt().plusSeconds(1), "iso-world");
+        try (var repo = noAutoCleanSettings.open(isoRepo, ignored -> {}, "FIXED_CHUNKS", null)) {
+            engine.backup(StagedDirectoryView.copy(cdcSource, cdcStage, budget, () -> {}), repo, iso3, UUID.randomUUID(), LIMITS);
+            repo.deleteIndependentSnapshot(iso3.id(), () -> {}, () -> {});
+            require(repo.collectUnreferencedBlocks(100_000, 1 << 20, false, () -> {}) == 0,
+                "auto GC must respect fixed-chunks.cleanUnreferenced=false");
+            require(repo.collectUnreferencedBlocks(100_000, 1 << 20, true, () -> {}) > 0,
+                "manual forceSweep GC must reclaim unreferenced blocks even when cleanUnreferenced=false");
+        }
+        // 验证 storageLimitBytes 超限时触发 GC 回收旧未引用块且不会误删当前暂存快照的新块
+        var limitGcRepo = Files.createDirectory(work.resolve("limit-gc-repo"));
+        var limitGcSource = Files.createDirectory(work.resolve("limit-gc-source"));
+        var limitGcStage = Files.createDirectory(work.resolve("limit-gc-stage"));
+        byte[] partA = new byte[128 * 1024];
+        byte[] partB = new byte[128 * 1024];
+        new Random(101).nextBytes(partA);
+        new Random(202).nextBytes(partB);
+        var limitGcCfg = new java.util.LinkedHashMap<>(cdcCfg);
+        limitGcCfg.put("dedup.cdc.storageLimitBytes", "200KB");
+        limitGcCfg.put("dedup.cdc.cleanUnreferenced", "true");
+        limitGcCfg.put("dedup.cdc.blockRetentionSeconds", "0");
+        var limitGcSettings = provider.configure(limitGcCfg);
+        try (var repo = limitGcSettings.open(limitGcRepo, ignored -> {}, "CDC", null)) {
+            Files.write(limitGcSource.resolve("blob.bin"), partA);
+            var sA = new Snapshot(UUID.randomUUID(), Instant.now(), "limit-world");
+            engine.backup(StagedDirectoryView.copy(limitGcSource, limitGcStage, budget, () -> {}), repo, sA, UUID.randomUUID(), LIMITS);
+            repo.deleteIndependentSnapshot(sA.id(), () -> {}, () -> {});
+            // 删除 sOld 后让 sAnchor 保持存活，以便下一次写入触发存储限额 GC。
+            Files.write(limitGcSource.resolve("blob.bin"), partA);
+            var sOld = new Snapshot(UUID.randomUUID(), sA.createdAt().plusSeconds(1), "limit-world");
+            engine.backup(StagedDirectoryView.copy(limitGcSource, limitGcStage, budget, () -> {}), repo, sOld, UUID.randomUUID(), LIMITS);
+            Files.writeString(limitGcSource.resolve("tiny.txt"), "keep");
+            var sAnchor = new Snapshot(UUID.randomUUID(), sA.createdAt().plusSeconds(2), "limit-world");
+            Files.delete(limitGcSource.resolve("blob.bin"));
+            engine.backup(StagedDirectoryView.copy(limitGcSource, limitGcStage, budget, () -> {}), repo, sAnchor, UUID.randomUUID(), LIMITS);
+            repo.deleteIndependentSnapshot(sOld.id(), () -> {}, () -> {}); // sAnchor 仍在，sOld 的 ~128KB 块成为未引用块
+            Files.write(limitGcSource.resolve("blob.bin"), partB);
+            var sNew = new Snapshot(UUID.randomUUID(), sA.createdAt().plusSeconds(3), "limit-world");
+            engine.backup(StagedDirectoryView.copy(limitGcSource, limitGcStage, budget, () -> {}), repo, sNew, UUID.randomUUID(), LIMITS);
+            require(engine.verify(repo, sNew.id(), LIMITS).bytes() == partB.length + 4L,
+                "storageLimitBytes GC must reclaim old unreferenced blocks without deleting newly staged blocks");
+        }
+        System.out.println("Modular config, migration, FastCDC, dedup v4, and combined modes passed.");
+    }
+
+    private static void exerciseBlockRetentionPools(Path work) throws IOException {
+        var root = Files.createDirectory(work.resolve("pool-retention"));
+        var v4 = Files.createDirectory(root.resolve("blocks-v4"));
+        var fixed = Files.createDirectories(v4.resolve("fixed-chunks/sha256/00"));
+        var cdc = Files.createDirectories(v4.resolve("cdc/sha256/00"));
+        var shared = Files.createDirectories(v4.resolve("sha256/00"));
+        var v2 = Files.createDirectories(root.resolve("blocks-v2/00"));
+        var file = "0".repeat(64) + ".zst";
+        for (var pool : java.util.List.of(fixed, cdc, shared, v2)) Files.writeString(pool.resolve(file), "test");
+        Files.createDirectory(v4.resolve("misc"));
+        Files.createDirectory(cdc.getParent().resolve("stray-shard"));
+
+        var provider = new ZstdProvider();
+        var config = new java.util.LinkedHashMap<>(provider.defaults());
+        config.put("dedup.fixed-chunks.blockRetentionSeconds", "7d");
+        config.put("dedup.cdc.blockRetentionSeconds", "30d");
+        try (var repository = provider.configure(config).open(root, ignored -> {}, "FIXED_CHUNKS", null)) {
+            var initial = repository.collectUnreferencedBlocksResult(10, 1024, false, () -> {});
+            require(initial.status() == io.github.zct_studio.barusikozako.backend.ManagedRepository
+                .BlockCollectionStatus.NOTHING_RECLAIMED && initial.reclaimedBytes() == 0,
+                "every pool should initially retain newly discovered orphans");
+            var old = java.nio.file.attribute.FileTime.from(Instant.now().minusSeconds(8L * 86_400));
+            for (var pool : java.util.List.of(fixed, cdc, shared, v2)) {
+                Files.setLastModifiedTime(pool.resolve(file + ".unreferenced"), old);
+            }
+            var swept = repository.collectUnreferencedBlocksResult(10, 1024, false, () -> {});
+            require(swept.status() == io.github.zct_studio.barusikozako.backend.ManagedRepository
+                .BlockCollectionStatus.RECLAIMED && swept.reclaimedBytes() == 8,
+                "only fixed and legacy pools should reclaim eight-day-old orphans");
+            require(Files.exists(cdc.resolve(file)) && Files.exists(shared.resolve(file)),
+                "CDC and shared pools must retain blocks for the longer period");
+        }
+    }
+
+    private static void exerciseDifferentialRollover(Path work) throws IOException {
+        var provider = new ZstdProvider();
+        var cfg = new java.util.LinkedHashMap<>(provider.defaults());
+        cfg.put("writeMode", "differential");
+        cfg.put("traditional.differential.maxDifferentials", "2");
+        cfg.put("traditional.differential.fullThresholdPercent", "0");
+        var settings = provider.configure(cfg);
+
+        var repoPath = Files.createDirectory(work.resolve("diff-rollover-repo"));
+        var source = Files.createDirectory(work.resolve("diff-rollover-source"));
+        var stage = Files.createDirectory(work.resolve("diff-rollover-stage"));
+        var engine = new BackupEngine();
+        var budget = new StagedDirectoryView.CopyBudget(8L << 20, 100, 32);
+        var baseTime = Instant.now();
+
+        var snapIds = new java.util.ArrayList<UUID>();
+        try (var repo = settings.open(repoPath, ignored -> {}, "CONFIGURED", null)) {
+            for (int i = 0; i < 4; i++) {
+                Files.writeString(source.resolve("state.txt"), "rev-" + i);
+                var snap = new Snapshot(UUID.randomUUID(), baseTime.plusSeconds(i), "diff-world");
+                snapIds.add(snap.id());
+                engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}), repo, snap, UUID.randomUUID(), LIMITS);
+                boolean expectDelta = (i == 1 || i == 2);
+                boolean hasSidecar = Files.exists(repoPath.resolve("snapshots")
+                    .resolve(ZstdRepository.directoryName(snap)).resolve(ZstdOverlay.INHERITED));
+                require(hasSidecar == expectDelta, "differential auto-rollover mismatch at step " + i);
+                require(engine.verify(repo, snap.id(), LIMITS).entries() == 1, "differential verify failed at " + i);
+            }
+            // 验证乱序传入 [child, parent] 时删除预览仍保持后代在前、基线在后
+            var ordered = repo.previewSnapshotFamilies(java.util.List.of(snapIds.get(1), snapIds.get(0)), false, ignored -> {});
+            require(ordered.indexOf(snapIds.get(1)) < ordered.indexOf(snapIds.get(0))
+                && ordered.indexOf(snapIds.get(2)) < ordered.indexOf(snapIds.get(0)),
+                "snapshotRemovalOrder must place all children before their parent baseline");
+            // 验证时间保留策略：非严格模式下仅当整条依赖链全部早于 cutoff 才过期；严格模式下基线早于 cutoff 即过期
+            // 此时第 1 条链包含 t+0 (full), t+1 (diff), t+2 (diff)；第 2 条链包含 t+3 (full)
+            var midCutoff = baseTime.plusSeconds(1); // 仅 t+0 早于 cutoff，t+1/t+2 未过期
+            require(repo.expiredFullBackups(midCutoff, false, 1 << 20).isEmpty(),
+                "non-strict age retention must wait for all dependants to expire");
+            require(repo.expiredFullBackups(midCutoff, true, 1 << 20).size() == 1,
+                "strict age retention should expire baseline as soon as baseline passes cutoff");
+            var chainCutoff = baseTime.plusSeconds(3); // t+0, t+1, t+2 全部早于 cutoff，t+3 未过期
+            require(repo.expiredFullBackups(chainCutoff, false, 1 << 20).size() == 1,
+                "non-strict age retention should expire full family once all dependants expire");
+            var otherSource = new Snapshot(UUID.randomUUID(), baseTime.minusSeconds(10), "other-world");
+            engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}),
+                repo, otherSource, UUID.randomUUID(), LIMITS);
+            require(repo.oldestFullBackups(1, true, 1 << 20, "diff-world").equals(java.util.List.of(snapIds.get(0))),
+                "count retention must exclude other sources");
+            var farCutoff = baseTime.plusSeconds(1000); // 所有备份均早于 cutoff 时，仍必须保留最新的一个全量家族
+            require(repo.expiredFullBackups(farCutoff, true, 1 << 20).equals(java.util.List.of(snapIds.get(0))),
+                "age retention must always retain the latest full backup family of each source");
+        }
+
+        // 验证 differential_cdc 在开启 fullThresholdPercent=80 与 independentManifest=true 时按实际新增块字节判阈值，且 dedup.cdc.fullIntervalSeconds 生效
+        var diffCdcCfg = new java.util.LinkedHashMap<>(provider.defaults());
+        diffCdcCfg.put("writeMode", "differential_cdc");
+        diffCdcCfg.put("dedup.cdc.minChunkSize", "4KiB");
+        diffCdcCfg.put("dedup.cdc.avgChunkSize", "8KiB");
+        diffCdcCfg.put("dedup.cdc.maxChunkSize", "16KiB");
+        diffCdcCfg.put("dedup.cdc.fullIntervalSeconds", "30");
+        var diffCdcSettings = provider.configure(diffCdcCfg);
+        var diffCdcRepo = Files.createDirectory(work.resolve("diff-cdc-rollover-repo"));
+        byte[] payload = new byte[128 * 1024];
+        new Random(909).nextBytes(payload);
+        Files.write(source.resolve("big.bin"), payload);
+        try (var repo = diffCdcSettings.open(diffCdcRepo, ignored -> {}, "CONFIGURED", null)) {
+            var d0 = new Snapshot(UUID.randomUUID(), baseTime, "diff-world");
+            engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}), repo, d0, UUID.randomUUID(), LIMITS);
+            Files.writeString(source.resolve("state.txt"), "tiny-1");
+            var d1 = new Snapshot(UUID.randomUUID(), baseTime.plusSeconds(5), "diff-world");
+            engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}), repo, d1, UUID.randomUUID(), LIMITS);
+            Files.writeString(source.resolve("state.txt"), "tiny-2");
+            var d2 = new Snapshot(UUID.randomUUID(), baseTime.plusSeconds(10), "diff-world");
+            engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}), repo, d2, UUID.randomUUID(), LIMITS);
+            var d3 = new Snapshot(UUID.randomUUID(), baseTime.plusSeconds(35), "diff-world");
+            engine.backup(StagedDirectoryView.copy(source, stage, budget, () -> {}), repo, d3, UUID.randomUUID(), LIMITS);
+            var layouts = new java.util.HashMap<UUID, Snapshot.Layout>();
+            for (var s : repo.snapshots(Optional.empty(), 16, 1 << 20).entries())
+                layouts.put(s.id(), s.stats().orElseThrow().layout());
+            require(layouts.get(d0.id()) == Snapshot.Layout.FULL_CDC, "d0 must roll over to FULL_CDC");
+            require(layouts.get(d1.id()) == Snapshot.Layout.DIFFERENTIAL_CDC, "d1 must be DIFFERENTIAL_CDC");
+            require(layouts.get(d2.id()) == Snapshot.Layout.DIFFERENTIAL_CDC,
+                "d2 must stay DIFFERENTIAL_CDC instead of false threshold rollover on manifest size");
+            require(layouts.get(d3.id()) == Snapshot.Layout.FULL_CDC,
+                "d3 must roll over to FULL_CDC when dedup.cdc.fullIntervalSeconds expires");
+
+            var commit = diffCdcRepo.resolve("snapshots").resolve(ZstdRepository.directoryName(d1)).resolve("commit");
+            var original = Files.readString(commit);
+            Files.writeString(commit, String.join("\n", original.lines().limit(5).toList()) + "\n");
+            expectFailure(() -> repo.isCommitted(d1.id(), UUID.randomUUID()));
+            expectFailure(() -> repo.collectUnreferencedBlocks(1_000, 1 << 20, () -> {}));
+            Files.writeString(commit, original);
+            require(engine.verify(repo, d1.id(), LIMITS).bytes() == payload.length + 6,
+                "truncated v4 commit check must preserve the linked snapshot");
+        }
+        System.out.println("Differential auto-baseline, rollover, and age retention passed.");
     }
 }

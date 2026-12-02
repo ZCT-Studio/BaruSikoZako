@@ -4,6 +4,7 @@
 package io.github.zct_studio.barusikozako;
 
 import io.github.zct_studio.barusikozako.backend.ConfigUnits;
+import io.github.zct_studio.barusikozako.backend.ManagedRepository.BlockCollectionStatus;
 import io.github.zct_studio.barusikozako.core.BackupExclusions;
 import io.github.zct_studio.barusikozako.runtime.BackupIntegration;
 import io.github.zct_studio.barusikozako.runtime.BackupEvent;
@@ -71,6 +72,7 @@ public final class BaruSikoZakoServer {
         final WorldStartupGate.RestoreNotice restoreNotice;
         final java.util.concurrent.atomic.AtomicBoolean cleanCommandPending = new java.util.concurrent.atomic.AtomicBoolean();
         final Map<CommandActor, CleanPlan> cleanPlans = new java.util.HashMap<>();
+        final Map<CommandActor, DeletePlan> deletePlans = new java.util.HashMap<>();
         volatile FabricOperations operations;
         final Set<UUID> restoreNoticeRecipients;
         /** 服务器事件分发：在独立线程回调集成，不占用游戏主线程 */
@@ -115,6 +117,7 @@ public final class BaruSikoZakoServer {
     }
 
     private record CleanPlan(UUID token, FabricOperations.CleanSelection selection, Instant expiresAt) {}
+    private record DeletePlan(UUID token, SnapshotRef snapshot, Set<String> expectedSnapshots, int dependants, Instant expiresAt) {}
 
     private volatile WorldWorkers workers;
     private volatile BackupService operator;
@@ -144,9 +147,10 @@ public final class BaruSikoZakoServer {
             for (var name : names) {
                 var backend = Commands.literal(name)
                     .requires(GameCommandAccess::canManageBackupsConfigs)
-                    .then(configCommand(provider.keyword(), provider.defaults(), provider::configure));
+                    .then(configCommand(provider.keyword(), provider.defaults(), provider::configure, provider::migrate));
                 if (provider.keyword().equals(BackendRegistry.ZSTD)) {
                     backend.then(Commands.literal("help").executes(observeCommand(context -> cleanHelp(context.getSource()))))
+                        .then(Commands.literal("gc").executes(observeCommand(context -> runGc(context.getSource()))))
                         .then(Commands.literal("clean")
                             .then(Commands.argument("count", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1))
                                 .executes(observeCommand(context -> planClean(context.getSource(),
@@ -167,8 +171,40 @@ public final class BaruSikoZakoServer {
     private static int cleanHelp(CommandSourceStack source) {
         Chat.lines(source, Chat.Tone.INFO, "ZakoBak Zstd", List.of(
             Translations.text(source, "help.zstd_config"), Translations.text(source, "help.zstd_clean"),
-            Translations.text(source, "help.zstd_confirmation")));
+            Translations.text(source, "help.zstd_confirmation"), Translations.text(source, "help.zstd_gc")));
         return 1;
+    }
+
+    private int runGc(CommandSourceStack source) {
+        var session = workers;
+        var running = host;
+        if (running == null || session == null || session.operations == null || !BackendRegistry.ZSTD.equals(activeBackend))
+            return cleanUnavailable(source);
+        return runCleanCommand(source, session, () -> {
+            if (!running.maintainIfIdle(allowed -> {
+                var result = session.operations.collectReclaimed(allowed, true);
+                if (result.blocks().status() == BlockCollectionStatus.SKIPPED_MARK_BUDGET) {
+                    var message = result.removedSnapshots() > 0
+                        ? Translations.format(source, "gc.skipped_budget_snapshots", result.removedSnapshots())
+                        : Translations.text(source, "gc.skipped_budget");
+                    Chat.line(source, Chat.Tone.WARNING, message);
+                } else if (result.removedSnapshots() > 0 && result.reclaimedBytes() > 0) {
+                    var formatted = io.github.zct_studio.barusikozako.backend.ConfigUnits.formatBytes(
+                        result.reclaimedBytes(), io.github.zct_studio.barusikozako.backend.ConfigUnits.SizeUnit.BINARY, 2);
+                    Chat.line(source, Chat.Tone.SUCCESS,
+                        Translations.format(source, "gc.complete_both", result.removedSnapshots(), formatted));
+                } else if (result.removedSnapshots() > 0) {
+                    Chat.line(source, Chat.Tone.SUCCESS,
+                        Translations.format(source, "gc.complete_snapshots", result.removedSnapshots()));
+                } else if (result.reclaimedBytes() > 0) {
+                    var formatted = io.github.zct_studio.barusikozako.backend.ConfigUnits.formatBytes(
+                        result.reclaimedBytes(), io.github.zct_studio.barusikozako.backend.ConfigUnits.SizeUnit.BINARY, 2);
+                    Chat.line(source, Chat.Tone.SUCCESS, Translations.format(source, "gc.complete", formatted));
+                } else {
+                    Chat.line(source, Chat.Tone.INFO, Translations.text(source, "gc.empty"));
+                }
+            })) cleanUnavailable(source);
+        });
     }
 
     private int planClean(CommandSourceStack source, int count) {
@@ -280,7 +316,7 @@ public final class BaruSikoZakoServer {
                 if (!BackendRegistry.registered().containsKey(config.backendKeyword()) &&
                     !config.backendKeyword().equals(configuredBackend()))
                     throw new IllegalArgumentException("Backend is not installed: " + config.backendKeyword());
-            }))
+            }, ServerConfig::stripLegacyAuthorization))
             .then(configCommand("api", ApiConfig.defaults(), values -> ApiConfig.parse(values)))
             .then(Commands.literal("list")
                 .executes(observeCommand(context -> list(context.getSource(), 1)))
@@ -298,7 +334,7 @@ public final class BaruSikoZakoServer {
             .then(snapshotSelection("detail", BaruSikoZakoServer::detail))
             .then(snapshotCommand("verify",
                 snapshot -> new BackupRequest.Verify(snapshot, BackupRequest.VerificationLevel.FULL)))
-            .then(snapshotCommand("delete", BackupRequest.Delete::new))
+            .then(deleteCommand())
             .then(snapshotSelection("rollback", (source, snapshot) -> {
                 if (snapshot.consistency() == BackupService.Consistency.RELAXED)
                     Chat.line(source, Chat.Tone.WARNING, Translations.text(source, "notice.relaxed_restore"));
@@ -335,6 +371,10 @@ public final class BaruSikoZakoServer {
                 if (command.needsBaseline()) {
                     node = snapshotSelection(command.keyword(), (source, baseline) ->
                         backendBackup(source, provider.keyword(), mode, Optional.of(baseline.snapshot())));
+                } else if (command.optionalBaseline()) {
+                    node = snapshotSelection(command.keyword(), (source, baseline) ->
+                        backendBackup(source, provider.keyword(), mode, Optional.of(baseline.snapshot())))
+                        .executes(observeCommand(context -> backendBackup(context.getSource(), provider.keyword(), mode, Optional.empty())));
                 } else {
                     node.executes(observeCommand(context -> backendBackup(context.getSource(), provider.keyword(), mode, Optional.empty())));
                 }
@@ -372,6 +412,112 @@ public final class BaruSikoZakoServer {
     private LiteralArgumentBuilder<CommandSourceStack> snapshotCommand(
             String name, Function<SnapshotRef, BackupRequest> request) {
         return snapshotSelection(name, (source, snapshot) -> submit(source, request.apply(snapshot.snapshot())));
+    }
+
+    private LiteralArgumentBuilder<CommandSourceStack> deleteCommand() {
+        return Commands.literal("delete")
+            .then(snapshotUuid(this::requestDelete))
+            .then(Commands.literal("fullname").then(Commands.argument("folder", StringArgumentType.word())
+                .executes(observeCommand(context -> withSnapshotFolder(context.getSource(),
+                    StringArgumentType.getString(context, "folder"), this::requestDelete)))))
+            .then(Commands.argument("time", StringArgumentType.greedyString())
+                .suggests((context, builder) -> suggestSnapshots(builder, item -> item.createdAt().toString()))
+                .executes(observeCommand(context -> {
+                    var arg = StringArgumentType.getString(context, "time").strip();
+                    if (arg.startsWith("y-") || arg.startsWith("n-")) return confirmDelete(context.getSource(), arg);
+                    return withSnapshotTime(context.getSource(), arg, this::requestDelete);
+                })));
+    }
+
+    private int requestDelete(CommandSourceStack source, BackupService.SnapshotInfo snapshot) {
+        var session = workers;
+        var runningServer = source.getServer();
+        if (session == null || session.operations == null || runningServer == null) {
+            return submit(source, new BackupRequest.Delete(snapshot.snapshot()));
+        }
+        final UUID id;
+        try {
+            id = FabricOperations.parseId(snapshot.snapshot().snapshotId());
+        } catch (IllegalArgumentException invalid) {
+            Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "command.invalid_snapshot"));
+            return 0;
+        }
+        var actor = CommandActor.of(source);
+        try {
+            session.integrations.execute(() -> {
+                if (workers != session) return;
+                try {
+                    var family = session.operations.previewDeleteFamily(id);
+                    runningServer.executeIfPossible(() -> {
+                        if (workers != session) return;
+                        if (family.size() <= 1) {
+                            submit(source, new BackupRequest.Delete(snapshot.snapshot()));
+                            return;
+                        }
+                        int dependants = family.size() - 1;
+                        var expected = family.stream().map(UUID::toString)
+                            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                        var now = Instant.now();
+                        final UUID token;
+                        synchronized (session.deletePlans) {
+                            session.deletePlans.values().removeIf(plan -> !plan.expiresAt().isAfter(now));
+                            if (!session.deletePlans.containsKey(actor) && session.deletePlans.size() >= 64) {
+                                Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "delete.unavailable"));
+                                return;
+                            }
+                            token = UUID.randomUUID();
+                            session.deletePlans.put(actor, new DeletePlan(token, snapshot.snapshot(), expected,
+                                dependants, now.plusSeconds(300)));
+                        }
+                        Chat.line(source, Chat.Tone.WARNING,
+                            Chat.text(Translations.format(source, "delete.preview", dependants)),
+                            Chat.copy(token.toString(), token.toString()));
+                    });
+                } catch (io.github.zct_studio.barusikozako.backend.SnapshotInUseException inUse) {
+                    runningServer.executeIfPossible(() -> {
+                        if (workers == session) submit(source, new BackupRequest.Delete(snapshot.snapshot()));
+                    });
+                } catch (IOException | RuntimeException failure) {
+                    if (failure instanceof IOException && "repository is already locked".equals(failure.getMessage())) {
+                        runningServer.executeIfPossible(() -> {
+                            if (workers == session) submit(source, new BackupRequest.Delete(snapshot.snapshot()));
+                        });
+                        return;
+                    }
+                    LOG.log(System.Logger.Level.WARNING, "Could not preview dependent snapshots before deletion", failure);
+                    runningServer.executeIfPossible(() ->
+                        Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "delete.unavailable")));
+                }
+            });
+            return 1;
+        } catch (java.util.concurrent.RejectedExecutionException unavailable) {
+            Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "delete.unavailable"));
+            return 0;
+        }
+    }
+
+    private int confirmDelete(CommandSourceStack source, String confirmation) {
+        var session = workers;
+        if (session == null) {
+            Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "delete.unavailable"));
+            return 0;
+        }
+        var actor = CommandActor.of(source);
+        final DeletePlan plan;
+        synchronized (session.deletePlans) {
+            plan = session.deletePlans.get(actor);
+            if (plan == null || !plan.expiresAt().isAfter(Instant.now())
+                || !(confirmation.equals("y-" + plan.token()) || confirmation.equals("n-" + plan.token()))) {
+                Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "delete.invalid"));
+                return 0;
+            }
+            session.deletePlans.remove(actor);
+        }
+        if (confirmation.startsWith("n-")) {
+            Chat.line(source, Chat.Tone.INFO, Translations.text(source, "delete.cancelled"));
+            return 1;
+        }
+        return submit(source, new BackupRequest.Delete(plan.snapshot()), plan.expectedSnapshots());
     }
 
     private LiteralArgumentBuilder<CommandSourceStack> snapshotSelection(
@@ -864,11 +1010,17 @@ public final class BaruSikoZakoServer {
 
     private LiteralArgumentBuilder<CommandSourceStack> configCommand(
         String filename, Map<String, String> defaults, YamlSettings.Validator validator) {
+        return configCommand(filename, defaults, validator, Function.identity());
+    }
+
+    private LiteralArgumentBuilder<CommandSourceStack> configCommand(
+        String filename, Map<String, String> defaults, YamlSettings.Validator validator,
+        Function<Map<String, String>, Map<String, String>> migrator) {
         return Commands.literal("config").executes(observeCommand(context -> configPath(context.getSource(), filename)))
             .then(Commands.literal("get").then(Commands.argument("key", StringArgumentType.word())
                 .suggests((context, builder) -> suggestConfigKeys(defaults, builder))
                 .executes(observeCommand(context -> configGet(context.getSource(), filename, defaults,
-                    StringArgumentType.getString(context, "key"))))))
+                    StringArgumentType.getString(context, "key"), migrator)))))
             .then(Commands.literal("set").then(Commands.argument("key", StringArgumentType.word())
                 .suggests((context, builder) -> suggestConfigKeys(defaults, builder))
                 .then(Commands.argument("value", StringArgumentType.greedyString()).executes(observeCommand(context -> {
@@ -883,7 +1035,7 @@ public final class BaruSikoZakoServer {
                         active.integrations.execute(() -> {
                             try {
                                 var file = LoaderBridge.configDirectory().resolve("barusikozako").resolve(filename + ".yml");
-                                YamlSettings.change(file, defaults, key, value, validator);
+                                YamlSettings.change(file, defaults, key, value, validator, migrator);
                                 reportOperation(eventHost, filename.equals("server") || filename.equals("api")
                                     ? BackupEvent.Kind.UPDATE_CONFIGURATION : BackupEvent.Kind.UPDATE_BACKEND_CONFIGURATION,
                                     actor);
@@ -908,7 +1060,8 @@ public final class BaruSikoZakoServer {
         return builder.buildFuture();
     }
 
-    private int configGet(CommandSourceStack source, String filename, Map<String, String> defaults, String key) {
+    private int configGet(CommandSourceStack source, String filename, Map<String, String> defaults, String key,
+                          Function<Map<String, String>, Map<String, String>> migrator) {
         if (!defaults.containsKey(key)) {
             Chat.line(source, Chat.Tone.FAILURE, Translations.format(source, "command.config_unknown", key));
             return 0;
@@ -919,9 +1072,9 @@ public final class BaruSikoZakoServer {
             active.integrations.execute(() -> {
                 try {
                     var file = LoaderBridge.configDirectory().resolve("barusikozako").resolve(filename + ".yml");
-                    var settings = YamlSettings.load(file, defaults, false, () -> Map.of());
+                    var settings = migrator.apply(YamlSettings.load(file, defaults, false, () -> Map.of()));
                     Chat.line(source, Chat.Tone.INFO,
-                        Translations.format(source, "command.config_value", key, settings.get(key)));
+                        Translations.format(source, "command.config_value", key, settings.getOrDefault(key, defaults.get(key))));
                 } catch (IOException | RuntimeException failure) {
                     LOG.log(System.Logger.Level.WARNING, "Could not read configuration", failure);
                     Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "command.config_read_failed"));
@@ -1001,7 +1154,7 @@ public final class BaruSikoZakoServer {
     private void start(MinecraftServer server, WorldWorkers session) {
         try {
             var config = ServerConfig.load(true);
-            var api = loadApiConfig();
+            var api = ApiConfig.loadForIntegrations();
             if (!BackendRegistry.registered().containsKey(config.backendKeyword())) {
                 LOG.log(System.Logger.Level.INFO, "No selected backup backend installed: {0}", config.backendKeyword());
                 return;
@@ -1072,20 +1225,6 @@ public final class BaruSikoZakoServer {
             // 播放器活动、关闭或前台提交会抢占维护
         } catch (IOException | RuntimeException failure) {
             LOG.log(System.Logger.Level.WARNING, "Repository maintenance did not complete", failure);
-        }
-    }
-
-    /** 授权配置不可用时回退到默认值（关闭授权），不影响备份本体 */
-    private static ApiConfig loadApiConfig() {
-        try {
-            return ApiConfig.load(true);
-        } catch (IOException | RuntimeException failure) {
-            LOG.log(System.Logger.Level.WARNING, "Could not read api.yml; integration authorization stays disabled", failure);
-            try {
-                return ApiConfig.parse(ApiConfig.defaults());
-            } catch (IOException impossible) {
-                throw new IllegalStateException(impossible);
-            }
         }
     }
 
@@ -1490,18 +1629,29 @@ public final class BaruSikoZakoServer {
     }
 
     private int submit(CommandSourceStack source, BackupRequest request) {
+        return submit(source, request, Set.of());
+    }
+
+    private int submit(CommandSourceStack source, BackupRequest request, Set<String> confirmedDeleteSnapshots) {
         var service = service(source);
         if (service == null) return 0;
         var binding = commandBinding;
-        var submission = binding == null ? service.submit(request, operator(source)) : binding.submit(request, rules -> {
-            if (!(source.getEntity() instanceof net.minecraft.server.level.ServerPlayer)) return;
-            var notice = io.github.zct_studio.barusikozako.runtime.host.RuleNotice.forPlayer(rules,
-                Translations.format(source, "command.ignore_rules", rules.size()),
-                Translations.text(source, "command.ignore_rules_more")).split("\n");
-            var lines = new ArrayList<List<Chat.Piece>>();
-            for (int index = 1; index < notice.length; index++) lines.add(rulePieces(notice[index]));
-            Chat.richLines(source, Chat.Tone.INFO, notice[0], lines);
-        }, operator(source));
+        final BackupService.Submission submission;
+        if (binding == null) {
+            submission = service.submit(request, operator(source));
+        } else if (request instanceof BackupRequest.Delete delete && !confirmedDeleteSnapshots.isEmpty()) {
+            submission = binding.submitConfirmedDelete(delete, confirmedDeleteSnapshots, operator(source));
+        } else {
+            submission = binding.submit(request, rules -> {
+                if (!(source.getEntity() instanceof net.minecraft.server.level.ServerPlayer)) return;
+                var notice = io.github.zct_studio.barusikozako.runtime.host.RuleNotice.forPlayer(rules,
+                    Translations.format(source, "command.ignore_rules", rules.size()),
+                    Translations.text(source, "command.ignore_rules_more")).split("\n");
+                var lines = new ArrayList<List<Chat.Piece>>();
+                for (int index = 1; index < notice.length; index++) lines.add(rulePieces(notice[index]));
+                Chat.richLines(source, Chat.Tone.INFO, notice[0], lines);
+            }, operator(source));
+        }
         if (submission instanceof BackupService.Submission.Accepted accepted) {
             var display = progressDisplay;
             if (display != null && (request.kind() == BackupRequest.Kind.BACKUP ||

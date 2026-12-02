@@ -118,6 +118,12 @@ public final class AccessChecks {
              var binding = host.bind("editor", new Grant(Map.of("local", rights, "other", rights),
                  Set.of("world"), Set.of()))) {
             var service = binding.service();
+            var delete = new BackupRequest.Delete(one);
+            var invalid = new BackupService.Submission.Rejected(BackupService.Rejection.INVALID_REQUEST);
+            require(binding.submitConfirmedDelete(delete, Set.of(), Optional.empty()).equals(invalid),
+                "empty confirmation allowed deletion");
+            require(binding.submitConfirmedDelete(delete, Set.of(two.snapshotId()), Optional.empty()).equals(invalid),
+                "confirmation omitting the requested snapshot allowed deletion");
             for (var snapshot : List.of(one, two)) {
                 var submission = (BackupService.Submission.Accepted) service.submit(new BackupRequest.Delete(snapshot));
                 submission.completion().toCompletableFuture().get(5, TimeUnit.SECONDS);

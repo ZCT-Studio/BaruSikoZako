@@ -95,7 +95,7 @@ final class FabricOperations implements BackupApiHost.Operations {
     @Override
     public void updateConfiguration(String key, String value) throws IOException {
         var path = LoaderBridge.configDirectory().resolve("barusikozako").resolve("server.yml");
-        YamlSettings.change(path, ServerConfig.defaults(), key, value, ServerConfig::parse);
+        YamlSettings.change(path, ServerConfig.defaults(), key, value, ServerConfig::parse, ServerConfig::stripLegacyAuthorization);
     }
 
     @Override
@@ -233,7 +233,11 @@ final class FabricOperations implements BackupApiHost.Operations {
         var defaults = provider.defaults();
         var path = LoaderBridge.configDirectory().resolve("barusikozako").resolve(backend + ".yml");
         var values = new java.util.LinkedHashMap<>(defaults);
-        values.putAll(YamlSettings.load(path, defaults, false, java.util.Map::of));
+        try {
+            values.putAll(provider.migrate(YamlSettings.load(path, defaults, false, java.util.Map::of)));
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid backend configuration for " + backend + ": " + invalid.getMessage(), invalid);
+        }
         return java.util.Map.copyOf(values);
     }
 
@@ -241,7 +245,7 @@ final class FabricOperations implements BackupApiHost.Operations {
     public void updateBackendConfiguration(String backend, String key, String value) throws IOException {
         var provider = backend(backend);
         YamlSettings.change(LoaderBridge.configDirectory().resolve("barusikozako").resolve(backend + ".yml"),
-            provider.defaults(), key, value, provider::configure);
+            provider.defaults(), key, value, provider::configure, provider::migrate);
     }
 
     private static BackendProvider backend(String keyword) throws IOException {
@@ -259,6 +263,11 @@ final class FabricOperations implements BackupApiHost.Operations {
             if (request instanceof BackupRequest.Backup value) {
                 value.baseline().ifPresent(base -> parseId(base.snapshotId()));
                 if (!backend.supports(value.mode().name())) return Optional.of(Rejection.UNSUPPORTED);
+                if (value.baseline().isEmpty() && switch (value.mode()) {
+                    case DIFFERENTIAL, DIFFERENTIAL_FIXED_CHUNKS, DIFFERENTIAL_CDC -> BackendRegistry.registered().get(config.backendKeyword()).commands().stream()
+                        .noneMatch(command -> command.operation().equals(value.mode().name()) && command.optionalBaseline());
+                    default -> false;
+                }) return Optional.of(Rejection.INVALID_REQUEST);
                 if (value.mode() == BackupRequest.BackupMode.REBUILD) return Optional.empty();
             }
         } catch (IllegalArgumentException invalid) {
@@ -311,11 +320,7 @@ final class FabricOperations implements BackupApiHost.Operations {
                     snapshot.stats().map(Snapshot.Stats::archiveBytes).orElse(OptionalLong.empty()),
                     snapshot.stats().map(Snapshot.Stats::logicalBytes).orElse(OptionalLong.empty()),
                     snapshot.stats().flatMap(Snapshot.Stats::elapsed),
-                    snapshot.stats().map(stats -> switch (stats.layout()) {
-                        case FULL -> SnapshotLayout.FULL;
-                        case INCREMENTAL -> SnapshotLayout.INCREMENTAL;
-                        case DIFFERENTIAL -> SnapshotLayout.DIFFERENTIAL;
-                    }),
+                    snapshot.stats().map(stats -> SnapshotLayout.valueOf(stats.layout().name())),
                     operator(snapshot.trigger()))).toList(),
                 snapshots.next().map(UUID::toString));
         } catch (IOException | LinkageError failure) {
@@ -419,9 +424,21 @@ final class FabricOperations implements BackupApiHost.Operations {
                 if (!control.beginCommit()) throw new InterruptedIOException("Snapshot deletion not authorized");
             };
             if (control.allowDependentDeletion()) {
-                zstd.deleteSnapshotFamilies(java.util.List.of(id), false, this::checkRemovable, checkpoint, commit);
+                var expected = control.confirmedDependentSnapshots();
+                var candidates = new java.util.HashSet<String>();
+                zstd.deleteSnapshotFamilies(java.util.List.of(id), false, candidate -> {
+                    checkRemovable(candidate);
+                    candidates.add(candidate.toString());
+                }, checkpoint, () -> {
+                    if (expected.isEmpty() || !candidates.equals(expected))
+                        throw new IOException("Delete selection changed after confirmation; request a new preview");
+                    commit.enter();
+                });
             } else {
-                zstd.deleteIndependentSnapshot(id, checkpoint, commit);
+                zstd.deleteIndependentSnapshot(id, checkpoint, () -> {
+                    checkRemovable(id);
+                    commit.enter();
+                });
             }
             return new TaskResult.Deleted(request.snapshot());
         } catch (io.github.zct_studio.barusikozako.backend.SnapshotInUseException inUse) {
@@ -448,7 +465,7 @@ final class FabricOperations implements BackupApiHost.Operations {
                 }, config.backupReadBytesPerSecond()), () -> {
                     if (!control.beginCommit()) throw new InterruptedIOException("Snapshot rebuild not authorized");
                 });
-            enforceRetention(saved.id());
+            enforceRetention(saved, "FULL");
             return new TaskResult.BackupCommitted(new SnapshotRef(REPOSITORY_ID, saved.id().toString()));
         } catch (ManagedRepository.CommitUncertain uncertain) {
             LOG.warn("Snapshot rebuild outcome could not be confirmed", uncertain);
@@ -531,7 +548,7 @@ final class FabricOperations implements BackupApiHost.Operations {
                     LOG.warn("Backup committed but statistics could not be stored", failure);
                 }
             }
-            enforceRetention(snapshot.id());
+            enforceRetention(snapshot, request.mode().name());
             var committed = new TaskResult.BackupCommitted(new SnapshotRef(REPOSITORY_ID, snapshot.id().toString()),
                 OptionalLong.of(bytes.get()), archiveBytes,
                 Optional.of(java.time.Duration.ofNanos(System.nanoTime() - started)), relaxedFiles);
@@ -571,17 +588,49 @@ final class FabricOperations implements BackupApiHost.Operations {
                 "Snapshot is a configured or queued rollback baseline: " + id);
     }
 
-    private void enforceRetention(UUID committed) {
-        int limit = backend.maxFullBackups();
-        if (limit == 0) return;
+    private static Instant retentionCutoff(long maxAge) {
+        var now = Instant.now();
+        long secondsSinceEarliest = now.getEpochSecond() - Instant.MIN.getEpochSecond();
+        return now.minusSeconds(Math.min(maxAge, secondsSinceEarliest));
+    }
+
+    private void enforceRetention(Snapshot committed, String operation) {
+        int limit = backend.maxFullBackups(operation);
+        long maxAge = backend.maxBackupAgeSeconds();
+        if (limit == 0 && maxAge == 0) return;
         try (var repository = open()) {
-            var roots = repository.oldestFullBackups(limit, true, config.manifestBudget());
-            repository.deleteSnapshotFamilies(roots, true, id -> {
-                if (committed.equals(id)) throw new IOException("Retention would remove the newly committed snapshot");
-                checkRemovable(id);
-            }, () -> {}, () -> {});
+            if (limit > 0) {
+                var roots = repository.oldestFullBackups(limit, true, config.manifestBudget(), committed.source());
+                if (!roots.isEmpty()) {
+                    repository.deleteSnapshotFamilies(roots, true, id -> {
+                        if (committed.id().equals(id)) throw new IOException("Retention would remove the newly committed snapshot");
+                        checkRemovable(id);
+                    }, () -> {}, () -> {});
+                }
+            }
+            if (maxAge > 0) {
+                var cutoff = retentionCutoff(maxAge);
+                var expired = repository.expiredFullBackups(cutoff, backend.strictAgeDeletion(), config.manifestBudget());
+                for (var rootId : expired) {
+                    try {
+                        repository.deleteSnapshotFamilies(java.util.List.of(rootId), true, id -> {
+                            if (committed.id().equals(id)) throw new IOException("Age retention would remove the newly committed snapshot");
+                            checkRemovable(id);
+                        }, () -> {}, () -> {});
+                    } catch (io.github.zct_studio.barusikozako.backend.SnapshotInUseException protectedSnapshot) {
+                        LOG.warn("Skipped protected expired backup family {} during retention: {}", rootId, protectedSnapshot.getMessage());
+                    }
+                }
+            }
         } catch (IOException | RuntimeException failure) {
             LOG.warn("Backup committed but retention cleanup could not finish", failure);
+        }
+    }
+
+    java.util.List<UUID> previewDeleteFamily(UUID id) throws IOException {
+        if (Files.notExists(repository, LinkOption.NOFOLLOW_LINKS)) return java.util.List.of();
+        try (var repo = open()) {
+            return repo.previewSnapshotFamilies(java.util.List.of(id), false, this::checkRemovable);
         }
     }
 
@@ -614,13 +663,43 @@ final class FabricOperations implements BackupApiHost.Operations {
         }
     }
 
+    record GcSummary(int removedSnapshots, ManagedRepository.BlockCollection blocks) {
+        long reclaimedBytes() { return blocks.reclaimedBytes(); }
+    }
+
     void collect(java.util.function.BooleanSupplier mayContinue) throws IOException {
-        if (!mayContinue.getAsBoolean() || Files.notExists(repository, LinkOption.NOFOLLOW_LINKS)) return;
+        collectReclaimed(mayContinue, false);
+    }
+
+    GcSummary collectReclaimed(java.util.function.BooleanSupplier mayContinue, boolean forceSweep) throws IOException {
+        if (!mayContinue.getAsBoolean()) throw new InterruptedIOException("Maintenance yielded");
+        if (Files.notExists(repository, LinkOption.NOFOLLOW_LINKS))
+            return new GcSummary(0, ManagedRepository.BlockCollection.swept(0));
         try (var zstd = open()) {
-            long reclaimed = zstd.collectUnreferencedBlocks(1_000_000, config.manifestBudget(), () -> {
+            long maxAge = backend.maxBackupAgeSeconds();
+            int removed = 0;
+            if (maxAge > 0) {
+                var cutoff = retentionCutoff(maxAge);
+                var expired = zstd.expiredFullBackups(cutoff, backend.strictAgeDeletion(), config.manifestBudget());
+                for (var rootId : expired) {
+                    if (!mayContinue.getAsBoolean()) throw new InterruptedIOException("Maintenance yielded");
+                    try {
+                        removed += zstd.deleteSnapshotFamilies(java.util.List.of(rootId), true, this::checkRemovable, () -> {
+                            if (!mayContinue.getAsBoolean()) throw new InterruptedIOException("Maintenance yielded");
+                        }, () -> {
+                            if (!mayContinue.getAsBoolean()) throw new InterruptedIOException("Maintenance yielded");
+                        });
+                    } catch (io.github.zct_studio.barusikozako.backend.SnapshotInUseException protectedSnapshot) {
+                        LOG.warn("Skipped protected expired backup family {} during maintenance: {}", rootId, protectedSnapshot.getMessage());
+                    }
+                }
+                if (removed > 0) LOG.info("Removed {} expired snapshot(s) during maintenance", removed);
+            }
+            var blocks = zstd.collectUnreferencedBlocksResult(1_000_000, config.manifestBudget(), forceSweep, () -> {
                 if (!mayContinue.getAsBoolean()) throw new InterruptedIOException("Maintenance yielded");
             });
-            if (reclaimed > 0) LOG.info("Reclaimed {} bytes of unreferenced blocks", reclaimed);
+            if (blocks.reclaimedBytes() > 0) LOG.info("Reclaimed {} bytes of unreferenced blocks", blocks.reclaimedBytes());
+            return new GcSummary(removed, blocks);
         }
     }
 

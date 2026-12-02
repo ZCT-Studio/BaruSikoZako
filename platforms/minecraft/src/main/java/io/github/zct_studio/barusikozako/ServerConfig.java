@@ -19,7 +19,7 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
                     boolean fileCloneAuto, long backupReadBytesPerSecond, String backendKeyword,
                     boolean parseGitignore, boolean parsePteroignore, boolean keepAfterRecovery, boolean keepAfterRollback) {
     private static final String DEFAULTS = """
-        # BaruSikoZako Fabric专用服务器开发配置
+        # BaruSikoZako 服务端配置
         schema=1
         backend=barusikozako_backendzstd
         verify.contentBytes=256GiB
@@ -67,15 +67,31 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
     }
 
     static ServerConfig load(boolean createFile) throws IOException {
-        var directory = LoaderBridge.configDirectory().resolve("barusikozako");
-        var values = YamlSettings.load(directory.resolve("server.yml"), defaults(), createFile, Map::of);
+        var file = LoaderBridge.configDirectory().resolve("barusikozako").resolve("server.yml");
+        var defaults = defaults();
+        var raw = YamlSettings.load(file, defaults, createFile, Map::of);
+        var values = new LinkedHashMap<>(raw);
         // 授权已迁移到 api.yml；旧键在此剥离，避免未知键校验失败，并尽量自动迁移一次。
-        var legacy = new LinkedHashMap<String, String>();
-        for (String key : new java.util.ArrayList<>(values.keySet())) {
-            if (key.startsWith("api.")) legacy.put(key, values.remove(key));
+        boolean hasLegacyAuthorization = values.keySet().removeIf(key -> key.startsWith("api."));
+        var config = parse(values);
+        if (createFile && hasLegacyAuthorization) ApiConfig.loadForIntegrations();
+        if (createFile) YamlSettings.rewriteLegacyQuoted(file, defaults, raw, YamlSettings.UNITS_HEADER);
+        return config;
+    }
+
+    static Map<String, String> stripLegacyAuthorization(Map<String, String> values) {
+        if (values.keySet().stream().noneMatch(key -> key.startsWith("api."))) return values;
+        try {
+            if (!java.nio.file.Files.isRegularFile(ApiConfig.file(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                ApiConfig.load(true);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("cannot migrate legacy api.* settings to api.yml: " + failure.getMessage(), failure);
         }
-        if (!legacy.isEmpty()) ApiConfig.migrateLegacy(legacy);
-        return parse(values);
+        if (!java.nio.file.Files.isRegularFile(ApiConfig.file(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            throw new IllegalArgumentException("cannot remove legacy api.* settings before api.yml is persisted");
+        var stripped = new LinkedHashMap<>(values);
+        stripped.keySet().removeIf(key -> key.startsWith("api."));
+        return stripped;
     }
 
     static Map<String, String> defaults() {
@@ -113,10 +129,10 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
                 throw new IllegalArgumentException("invalid capture timing budget");
             if (settings.containsKey("capture.pauseMillis"))
                 System.getLogger("BaruSikoZako").log(System.Logger.Level.WARNING,
-                    "Legacy capture.pauseMillis is ignored by online capture; remove it from server.properties");
+                    "Legacy capture.pauseMillis is ignored by online capture; remove it from server.yml");
             if (settings.containsKey("capture.readOnlyMods"))
                 System.getLogger("BaruSikoZako").log(System.Logger.Level.WARNING,
-                    "Legacy capture.readOnlyMods is ignored by online capture; remove it from server.properties");
+                    "Legacy capture.readOnlyMods is ignored by online capture; remove it from server.yml");
             long readRate = ConfigUnits.bytes(settings.getProperty("backup.readBytesPerSecond", "0"));
             if (readRate < 0) throw new IllegalArgumentException("invalid read rate");
             var backend = settings.getProperty("backend");

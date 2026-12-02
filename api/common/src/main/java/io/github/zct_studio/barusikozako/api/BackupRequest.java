@@ -15,7 +15,11 @@ public sealed interface BackupRequest {
     enum Kind { BACKUP, VERIFY, RESTORE, DELETE }
 
     enum VerificationLevel { QUICK, FULL }
-    enum BackupMode { CONFIGURED, FULL, INCREMENTAL, DIFFERENTIAL, FIXED_CHUNKS, REBUILD }
+    enum BackupMode {
+        CONFIGURED, FULL, INCREMENTAL, DIFFERENTIAL, FIXED_CHUNKS, REBUILD,
+        CDC, FULL_FIXED_CHUNKS, INCREMENTAL_FIXED_CHUNKS, DIFFERENTIAL_FIXED_CHUNKS,
+        FULL_CDC, INCREMENTAL_CDC, DIFFERENTIAL_CDC
+    }
 
     /** 触发器详细信息是诊断性的，而不是授权身份 */
     record Trigger(String source, String reason, Map<String, String> metadata) {
@@ -44,9 +48,14 @@ public sealed interface BackupRequest {
             Objects.requireNonNull(trigger);
             Objects.requireNonNull(mode);
             Objects.requireNonNull(baseline);
-            if ((mode == BackupMode.DIFFERENTIAL || mode == BackupMode.REBUILD) != baseline.isPresent() ||
-                baseline.filter(snapshot -> !repositoryId.equals(snapshot.repositoryId())).isPresent())
-                throw new IllegalArgumentException("differential and rebuild requests require a point from the same repository");
+            boolean allowsBaseline = mode == BackupMode.DIFFERENTIAL
+                || mode == BackupMode.DIFFERENTIAL_FIXED_CHUNKS
+                || mode == BackupMode.DIFFERENTIAL_CDC
+                || mode == BackupMode.REBUILD;
+            if ((mode == BackupMode.REBUILD && baseline.isEmpty())
+                || (!allowsBaseline && baseline.isPresent())
+                || baseline.filter(snapshot -> !repositoryId.equals(snapshot.repositoryId())).isPresent())
+                throw new IllegalArgumentException("rebuild requires a baseline and only differential/rebuild modes accept a baseline from the same repository");
         }
 
         @Override public Kind kind() { return Kind.BACKUP; }

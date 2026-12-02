@@ -8,20 +8,14 @@ import io.github.zct_studio.barusikozako.backend.ConfigUnits;
 import io.github.zct_studio.barusikozako.core.BackupEngine;
 import io.github.zct_studio.barusikozako.zstd.ZstdProvider;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
+import io.github.zct_studio.barusikozako.internal.CheckedYaml;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import org.yaml.snakeyaml.LoaderOptions;
-import org.yaml.snakeyaml.Yaml;
-import org.yaml.snakeyaml.constructor.SafeConstructor;
-import org.yaml.snakeyaml.error.YAMLException;
 
 /**
  * 独立工作站配置。键名与游戏内 {@code config/barusikozako/server.yml} 及
@@ -30,7 +24,10 @@ import org.yaml.snakeyaml.error.YAMLException;
 public final class StandaloneConfig {
     public static final String DEFAULT_BACKEND = "barusikozako_backendzstd";
 
-    private static final int MAX_BYTES = 16 * 1024;
+    @FunctionalInterface
+    private interface Validator {
+        void validate(Map<String, String> values) throws IOException;
+    }
 
     private static final Map<String, String> SERVER_DEFAULTS = Map.ofEntries(
         Map.entry("schema", "1"),
@@ -50,6 +47,11 @@ public final class StandaloneConfig {
         # Size: B/Byte, KB, MB, GB, TB (decimal); KiB, MiB, GiB, TiB (binary)
 
         """;
+
+    private record ServerSettings(String backend, BackupEngine.Limits limits, long manifestBudget, long readRate,
+                                  Consistency consistency, boolean gitignore, boolean pteroignore) {}
+
+    private record MigrationOutput(String originalText, byte[] encoded) {}
 
     private final String backendKeyword;
     private final BackupEngine.Limits readLimits;
@@ -82,30 +84,32 @@ public final class StandaloneConfig {
     public boolean parsePteroignore() { return parsePteroignore; }
     public Map<String, String> backendSettings() { return backendSettings; }
 
-    public static StandaloneConfig load(Path configDir) throws IOException {
-        Files.createDirectories(configDir);
-        var server = loadYaml(configDir.resolve("server.yml"), SERVER_DEFAULTS, SERVER_HEADER);
-        String backend = server.getOrDefault("backend", DEFAULT_BACKEND);
-        if (!backend.matches("[a-z][a-z0-9_-]{1,63}"))
-            throw new IOException("Invalid backend keyword: " + backend);
+    public static synchronized StandaloneConfig load(Path configDir) throws IOException {
+        if (!Files.isDirectory(configDir)) Files.createDirectories(configDir);
+        var serverFile = configDir.resolve("server.yml");
+        var server = loadYaml(serverFile, SERVER_DEFAULTS, SERVER_HEADER);
+        var parsed = parseServer(server);
+        var backend = parsed.backend();
 
         var provider = new ZstdProvider();
         var backendDefaults = provider.defaults();
+        var backendFile = configDir.resolve(backend + ".yml");
+        var rawBackend = loadYaml(backendFile, backendDefaults, backendHeader(backend));
+        var migrated = migrateBackend(provider, rawBackend);
         var backendValues = new LinkedHashMap<>(backendDefaults);
-        backendValues.putAll(loadYaml(configDir.resolve(backend + ".yml"), backendDefaults, backendHeader(backend)));
+        backendValues.putAll(migrated);
         // 校验后端配置（复用 ZstdProvider 的校验语义）
-        provider.configure(Map.copyOf(backendValues));
+        validateBackend(provider, backendValues);
+        var serverData = migrationOutput(serverFile, server, server, SERVER_DEFAULTS, SERVER_HEADER,
+            false, StandaloneConfig::parseServer);
+        var backendData = migrationOutput(backendFile, rawBackend, backendValues, backendDefaults,
+            backendHeader(backend), !migrated.equals(rawBackend), values -> validateBackend(provider, values));
+        // Both outputs are validated first. Each file is replaced independently and can be retried on the next load.
+        if (serverData != null) CheckedYaml.persistMigration(serverFile, serverData.encoded(), serverData.originalText());
+        if (backendData != null) CheckedYaml.persistMigration(backendFile, backendData.encoded(), backendData.originalText());
 
-        var limits = new BackupEngine.Limits(bytes(server, "verify.contentBytes"),
-            bytes(server, "verify.archiveBytes"), positive(server, "verify.entries"));
-        long manifest = bytes(server, "query.manifestBytes");
-        long rate = ConfigUnits.bytes(server.getOrDefault("backup.readBytesPerSecond", "0"));
-        if (rate < 0) throw new IOException("invalid read rate");
-        var consistency = Consistency.parse(server.getOrDefault("capture.consistency", "strict"));
-        boolean gitignore = bool(server, "ignore.gitignore");
-        boolean ptero = bool(server, "ignore.pteroignore");
-        return new StandaloneConfig(backend, limits, manifest, rate, consistency, gitignore, ptero,
-            Map.copyOf(backendValues));
+        return new StandaloneConfig(backend, parsed.limits(), parsed.manifestBudget(), parsed.readRate(),
+            parsed.consistency(), parsed.gitignore(), parsed.pteroignore(), Map.copyOf(backendValues));
     }
 
     private static String backendHeader(String backend) {
@@ -114,62 +118,94 @@ public final class StandaloneConfig {
     }
 
     /** 返回生效中的 server.yml 扁平键值。 */
-    public static Map<String, String> serverValues(Path configDir) throws IOException {
-        return loadYaml(configDir.resolve("server.yml"), SERVER_DEFAULTS, SERVER_HEADER);
+    public static synchronized Map<String, String> serverValues(Path configDir) throws IOException {
+        var values = new LinkedHashMap<>(SERVER_DEFAULTS);
+        values.putAll(loadYaml(configDir.resolve("server.yml"), SERVER_DEFAULTS, SERVER_HEADER));
+        return values;
     }
 
     /** 返回生效中的后端 yml 扁平键值。 */
-    public static Map<String, String> backendValues(Path configDir) throws IOException {
+    public static synchronized Map<String, String> backendValues(Path configDir) throws IOException {
         var server = serverValues(configDir);
-        var backend = server.getOrDefault("backend", DEFAULT_BACKEND);
-        return loadYaml(configDir.resolve(backend + ".yml"), new ZstdProvider().defaults(), backendHeader(backend));
+        var backend = backendKeyword(server);
+        var provider = new ZstdProvider();
+        var defaults = provider.defaults();
+        var values = new LinkedHashMap<>(defaults);
+        values.putAll(migrateBackend(provider, loadYaml(configDir.resolve(backend + ".yml"), defaults, backendHeader(backend))));
+        return values;
     }
 
-    public static void setServerValue(Path configDir, String key, String value) throws IOException {
+    public static synchronized void setServerValue(Path configDir, String key, String value) throws IOException {
         var defaults = SERVER_DEFAULTS;
         if (!defaults.containsKey(key)) throw new IOException("Unknown server configuration key: " + key);
         if ("schema".equals(key)) throw new IOException("The schema key is read-only");
-        var values = new LinkedHashMap<>(serverValues(configDir));
+        var file = configDir.resolve("server.yml");
+        var original = loadText(file, defaults, SERVER_HEADER);
+        var values = new LinkedHashMap<>(defaults);
+        values.putAll(flatten(original));
         values.put(key, value);
-        validateServer(values);
-        atomicWrite(configDir.resolve("server.yml"), render(values, SERVER_HEADER));
+        CheckedYaml.replace(file, validatedOutput(values, SERVER_HEADER, StandaloneConfig::parseServer), original);
     }
 
-    public static void setBackendValue(Path configDir, String key, String value) throws IOException {
-        var backend = serverValues(configDir).getOrDefault("backend", DEFAULT_BACKEND);
+    public static synchronized void setBackendValue(Path configDir, String key, String value) throws IOException {
+        var backend = backendKeyword(serverValues(configDir));
         var defaults = new ZstdProvider().defaults();
         if (!defaults.containsKey(key)) throw new IOException("Unknown backend configuration key: " + key);
         if ("schema".equals(key)) throw new IOException("The schema key is read-only");
-        var values = new LinkedHashMap<>(backendValues(configDir));
+        var file = configDir.resolve(backend + ".yml");
+        var original = loadText(file, defaults, backendHeader(backend));
+        var provider = new ZstdProvider();
+        var values = new LinkedHashMap<>(defaults);
+        values.putAll(migrateBackend(provider, flatten(original)));
         values.put(key, value);
-        new ZstdProvider().configure(Map.copyOf(values));
-        atomicWrite(configDir.resolve(backend + ".yml"), render(values, backendHeader(backend)));
+        CheckedYaml.replace(file, validatedOutput(values, backendHeader(backend),
+            parsed -> validateBackend(provider, parsed)), original);
     }
 
-    private static void validateServer(Map<String, String> server) {
-        String backend = server.getOrDefault("backend", DEFAULT_BACKEND);
-        if (!backend.matches("[a-z][a-z0-9_-]{1,63}")) throw new IllegalArgumentException("invalid backend keyword");
-        bytes(server, "verify.contentBytes");
-        bytes(server, "verify.archiveBytes");
-        positive(server, "verify.entries");
-        bytes(server, "query.manifestBytes");
-        if (ConfigUnits.bytes(server.getOrDefault("backup.readBytesPerSecond", "0")) < 0)
-            throw new IllegalArgumentException("invalid read rate");
-        Consistency.parse(server.getOrDefault("capture.consistency", "strict"));
-        bool(server, "ignore.gitignore");
-        bool(server, "ignore.pteroignore");
+    private static String backendKeyword(Map<String, String> server) throws IOException {
+        String keyword = server.getOrDefault("backend", DEFAULT_BACKEND);
+        if (!keyword.matches("[a-z][a-z0-9_-]{1,63}")) throw new IOException("Invalid backend keyword: " + keyword);
+        return keyword;
     }
 
-    private static void atomicWrite(Path file, String content) throws IOException {
-        Files.createDirectories(file.getParent());
-        var staged = Files.createTempFile(file.getParent(), ".config-", ".yml");
+    private static Map<String, String> migrateBackend(ZstdProvider provider, Map<String, String> values) throws IOException {
         try {
-            Files.writeString(staged, content, StandardCharsets.UTF_8);
-            Files.move(staged, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-        } finally {
-            Files.deleteIfExists(staged);
+            return provider.migrate(values);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid Zstd configuration: " + invalid.getMessage(), invalid);
         }
+    }
+
+    private static void validateBackend(ZstdProvider provider, Map<String, String> values) throws IOException {
+        try {
+            provider.configure(Map.copyOf(values));
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid Zstd configuration: " + invalid.getMessage(), invalid);
+        }
+    }
+
+    private static ServerSettings parseServer(Map<String, String> raw) throws IOException {
+        var server = new LinkedHashMap<>(SERVER_DEFAULTS);
+        server.putAll(raw);
+        if (!"1".equals(server.getOrDefault("schema", "1"))) throw new IOException("Unsupported Standalone server schema");
+        var backend = backendKeyword(server);
+        try {
+            var limits = new BackupEngine.Limits(bytes(server, "verify.contentBytes"),
+                bytes(server, "verify.archiveBytes"), positive(server, "verify.entries"));
+            long manifest = bytes(server, "query.manifestBytes");
+            long rate = ConfigUnits.bytes(server.getOrDefault("backup.readBytesPerSecond", "0"));
+            if (rate < 0) throw new IllegalArgumentException("invalid read rate");
+            return new ServerSettings(backend, limits, manifest, rate,
+                Consistency.parse(server.getOrDefault("capture.consistency", "strict")),
+                bool(server, "ignore.gitignore"), bool(server, "ignore.pteroignore"));
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid Standalone server configuration: " + invalid.getMessage(), invalid);
+        }
+    }
+
+    private static byte[] validatedOutput(Map<String, String> values, String header, Validator validator) throws IOException {
+        validator.validate(values);
+        return CheckedYaml.encode(values, header, Map.of());
     }
 
     private static long bytes(Map<String, String> values, String key) {
@@ -194,87 +230,38 @@ public final class StandaloneConfig {
     /** 读取并扁平化 YAML 映射，缺失时创建默认文件。 */
     private static Map<String, String> loadYaml(Path file, Map<String, String> defaults, String header)
             throws IOException {
+        return flatten(loadText(file, defaults, header));
+    }
+
+    private static String loadText(Path file, Map<String, String> defaults, String header) throws IOException {
         try {
-            return flatten(readText(file));
+            return CheckedYaml.readText(file);
         } catch (NoSuchFileException absent) {
-            var settings = new LinkedHashMap<>(defaults);
             try {
-                Files.write(file, render(settings, header).getBytes(StandardCharsets.UTF_8),
+                Files.write(file, CheckedYaml.encode(defaults, header, Map.of()),
                     StandardOpenOption.CREATE_NEW);
             } catch (FileAlreadyExistsException concurrent) {
-                return flatten(readText(file));
+                // Use the configuration that won creation.
             }
-            return settings;
+            return CheckedYaml.readText(file);
         }
     }
 
-    private static String readText(Path file) throws IOException {
-        try (var stream = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            var content = stream.readNBytes(MAX_BYTES + 1);
-            if (content.length > MAX_BYTES) throw new IOException("Configuration exceeds 16 KiB");
-            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(content)).toString();
-        }
+    private static MigrationOutput migrationOutput(Path file, Map<String, String> original,
+                                                   Map<String, String> migrated, Map<String, String> defaults,
+                                                   String header, boolean schemaChanged, Validator validator) throws IOException {
+        var text = CheckedYaml.readText(file);
+        if (!schemaChanged && !CheckedYaml.legacyQuoted(text)) return null;
+        if (!flatten(text).equals(original)) throw new IOException("Configuration changed during migration: " + file);
+        var merged = new LinkedHashMap<>(defaults);
+        merged.putAll(migrated);
+        return new MigrationOutput(text, validatedOutput(merged, header, validator));
     }
 
     private static Map<String, String> flatten(String text) throws IOException {
-        var options = new LoaderOptions();
-        options.setAllowDuplicateKeys(false);
-        options.setMaxAliasesForCollections(0);
-        options.setNestingDepthLimit(4);
-        options.setCodePointLimit(MAX_BYTES);
-        try {
-            Object loaded = new Yaml(new SafeConstructor(options)).load(text);
-            if (loaded == null) return new LinkedHashMap<>();
-            if (!(loaded instanceof Map<?, ?> fields)) throw new IOException("Expected a YAML mapping");
-            var values = new LinkedHashMap<String, String>();
-            flattenInto(fields, "", values);
-            return values;
-        } catch (YAMLException invalid) {
-            throw new IOException("Invalid YAML configuration", invalid);
-        }
-    }
-
-    private static void flattenInto(Map<?, ?> fields, String prefix, Map<String, String> values) throws IOException {
-        for (var field : fields.entrySet()) {
-            if (!(field.getKey() instanceof String key) || key.isEmpty())
-                throw new IOException("Expected string configuration keys");
-            var path = prefix.isEmpty() ? key : prefix + "." + key;
-            var value = field.getValue();
-            if (value instanceof Map<?, ?> nested) {
-                flattenInto(nested, path, values);
-            } else {
-                if (!(value instanceof String || value instanceof Integer || value instanceof Long
-                    || value instanceof Boolean))
-                    throw new IOException("Expected a scalar configuration value: " + path);
-                if (values.putIfAbsent(path, value.toString()) != null)
-                    throw new IOException("Duplicate configuration key: " + path);
-            }
-        }
-    }
-
-    private static String render(Map<String, String> settings, String header) {
-        var out = new StringBuilder(header);
-        var options = new org.yaml.snakeyaml.DumperOptions();
-        options.setDefaultScalarStyle(org.yaml.snakeyaml.DumperOptions.ScalarStyle.DOUBLE_QUOTED);
-        options.setSplitLines(false);
-        var yaml = new Yaml(options);
-        var root = new LinkedHashMap<String, Object>();
-        for (var entry : settings.entrySet()) {
-            putPath(root, entry.getKey().split("\\.", -1), 0, entry.getValue());
-        }
-        for (var entry : root.entrySet()) {
-            out.append(yaml.dump(Map.of(entry.getKey(), entry.getValue()))).append('\n');
-        }
-        return out.toString();
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void putPath(Map<String, Object> root, String[] parts, int index, String value) {
-        if (index == parts.length - 1) {
-            root.put(parts[index], value);
-            return;
-        }
-        var nested = (Map<String, Object>) root.computeIfAbsent(parts[index], ignored -> new LinkedHashMap<String, Object>());
-        putPath(nested, parts, index + 1, value);
+        // An empty Standalone file historically selects defaults.
+        if (text.lines().allMatch(line -> line.isBlank() || line.stripLeading().startsWith("#")))
+            return new LinkedHashMap<>();
+        return CheckedYaml.parse(text);
     }
 }

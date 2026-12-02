@@ -29,14 +29,16 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
     static final String DEFAULT_CANCELLED = "{result}";
     private static final System.Logger LOG = System.getLogger(ProgressConfig.class.getName());
     static final String FILE = "progress.yml";
-    static final int SCHEMA = 3;
+    static final int SCHEMA = 4;
 
-    /** 旧版模板结构，直接重写为新默认 */
-    private static final class SchemaMismatch extends IOException {
-        private SchemaMismatch(int actual) {
-            super("Unsupported progress display schema: " + actual);
-        }
-    }
+    private static final Map<String, String> LEGACY_KEYS = Map.ofEntries(
+        Map.entry("update-interval", "updateInterval"), Map.entry("non-initiated", "nonInitiated"),
+        Map.entry("text-color", "textColor"), Map.entry("show-stage", "showStage"),
+        Map.entry("show-percentage", "showPercentage"), Map.entry("show-processed-size", "showProcessedSize"),
+        Map.entry("show-total-size", "showTotalSize"), Map.entry("show-speed", "showSpeed"),
+        Map.entry("show-elapsed-time", "showElapsedTime"), Map.entry("show-estimated-time", "showEstimatedTime"),
+        Map.entry("show-original-size", "showOriginalSize"), Map.entry("show-backup-size", "showBackupSize"),
+        Map.entry("show-saved-space", "showSavedSpace"), Map.entry("show-saved-percentage", "showSavedPercentage"));
 
     private static final Set<String> DISPLAY_COLORS = Set.of(
         "pink", "blue", "red", "green", "yellow", "purple", "white");
@@ -124,13 +126,7 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
                 Files.writeString(file, DEFAULT_TEXT, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
                 return defaults();
             }
-            try {
-                return parse(YamlSettings.readText(file));
-            } catch (SchemaMismatch legacy) {
-                Files.writeString(file, DEFAULT_TEXT, StandardCharsets.UTF_8,
-                    StandardOpenOption.TRUNCATE_EXISTING);
-                return defaults();
-            }
+            return parse(YamlSettings.readText(file));
         } catch (IOException | RuntimeException failure) {
             LOG.log(System.Logger.Level.WARNING,
                 "Could not read progress display configuration; using defaults", failure);
@@ -160,18 +156,31 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
         }
         if (!(loaded instanceof Map<?, ?> root)) throw new IOException("Expected a YAML mapping");
         int schema = intValue(root.get("schema"), 1);
-        if (schema != SCHEMA) throw new SchemaMismatch(schema);
+        if (schema == 3) root = legacyKeys(root);
+        else if (schema != SCHEMA) throw new IOException("Unsupported progress display schema: " + schema);
         var size = section(root, "size");
         var template = section(root, "template");
         return new ProgressConfig(
             schema,
             bool(root.get("enabled"), true),
-            duration(root.get("update-interval"), 200, 100, 10_000),
+            duration(root.get("updateInterval"), 200, 100, 10_000),
             new Size(
                 !"decimal".equals(choice(size.get("unit"), Set.of("binary", "decimal"), "binary")),
                 clamp(intValue(size.get("precision"), 2), 0, 3)),
             operation(root, template, "backup", "green", Channel.BOSS_BAR, Audience.OPERATORS),
-            operation(root, template, "verify", "purple", Channel.NONE, Audience.ALL));
+            operation(root, template, "verify", "purple", Channel.NONE, schema == 3 ? Audience.ALL : Audience.OPERATORS));
+    }
+
+    private static Map<Object, Object> legacyKeys(Map<?, ?> source) throws IOException {
+        var result = new java.util.LinkedHashMap<Object, Object>();
+        for (var entry : source.entrySet()) {
+            Object key = entry.getKey();
+            if (key instanceof String name) key = LEGACY_KEYS.getOrDefault(name, name);
+            if (result.containsKey(key)) throw new IOException("Conflicting progress setting: " + key);
+            Object value = entry.getValue();
+            result.put(key, value instanceof Map<?, ?> nested ? legacyKeys(nested) : value);
+        }
+        return result;
     }
 
     private static Operation operation(Map<?, ?> root, Map<?, ?> templateRoot, String key,
@@ -180,7 +189,7 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
         var operation = section(root, key);
         var templates = section(templateRoot, key);
         var initiated = section(operation, "initiated");
-        var nonInitiated = section(operation, "non-initiated");
+        var nonInitiated = section(operation, "nonInitiated");
         var bossbar = section(operation, "bossbar");
         var info = section(operation, "progress");
         var completion = section(operation, "completion");
@@ -191,23 +200,23 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
                 Audience.parse(nonInitiated.get("audience"), nonInitiatedAudience)),
             new BossBar(
                 choice(bossbar.get("style"), BOSS_BAR_STYLES, "progress"),
-                color(bossbar.get("text-color"), "#FFFFFF")),
+                color(bossbar.get("textColor"), "#FFFFFF")),
             new Info(
-                bool(info.get("show-stage"), true),
-                bool(info.get("show-percentage"), true),
-                bool(info.get("show-processed-size"), true),
-                bool(info.get("show-total-size"), true),
-                bool(info.get("show-speed"), true),
-                bool(info.get("show-elapsed-time"), true),
-                bool(info.get("show-estimated-time"), true)),
+                bool(info.get("showStage"), true),
+                bool(info.get("showPercentage"), true),
+                bool(info.get("showProcessedSize"), true),
+                bool(info.get("showTotalSize"), true),
+                bool(info.get("showSpeed"), true),
+                bool(info.get("showElapsedTime"), true),
+                bool(info.get("showEstimatedTime"), true)),
             new Completion(
                 bool(completion.get("enabled"), true),
                 duration(completion.get("duration"), 10_000, 500, 120_000),
-                bool(completion.get("show-original-size"), true),
-                bool(completion.get("show-backup-size"), true),
-                bool(completion.get("show-saved-space"), true),
-                bool(completion.get("show-saved-percentage"), true),
-                bool(completion.get("show-elapsed-time"), true)),
+                bool(completion.get("showOriginalSize"), true),
+                bool(completion.get("showBackupSize"), true),
+                bool(completion.get("showSavedSpace"), true),
+                bool(completion.get("showSavedPercentage"), true),
+                bool(completion.get("showElapsedTime"), true)),
             new Colors(
                 displayColor(colors.get("preparing"), "white"),
                 displayColor(colors.get("running"), defaultRunningColor),
@@ -301,7 +310,7 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
 
         # 配置格式版本
         # Configuration schema version
-        schema: 3
+        schema: 4
 
         # 是否启用进度显示
         # Whether progress display is enabled
@@ -309,7 +318,7 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
 
         # 进度刷新间隔
         # Display refresh interval
-        update-interval: 200ms
+        updateInterval: 200ms
 
         # 存储大小单位
         # Storage size units
@@ -361,7 +370,7 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
           # 默认向所有管理员展示进度
           # Backups not started by the viewing player: scheduled, other players, console, third-party API
           # Progress is shown to all administrators by default
-          non-initiated:
+          nonInitiated:
             # bossbar / none
             display: bossbar
 
@@ -376,18 +385,18 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
 
             # 标题文字颜色，支持 HEX
             # Title color, HEX supported
-            text-color: "#FFFFFF"
+            textColor: "#FFFFFF"
 
           # 备份过程信息
           # Backup Progress text
           progress:
-            show-stage: true
-            show-percentage: true
-            show-processed-size: true
-            show-total-size: true
-            show-speed: true
-            show-elapsed-time: true
-            show-estimated-time: true
+            showStage: true
+            showPercentage: true
+            showProcessedSize: true
+            showTotalSize: true
+            showSpeed: true
+            showElapsedTime: true
+            showEstimatedTime: true
 
           # 任务结束后的结果展示
           # Completion display
@@ -398,11 +407,11 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
             # How long the result stays visible
             duration: 10s
 
-            show-original-size: true
-            show-backup-size: true
-            show-saved-space: true
-            show-saved-percentage: true
-            show-elapsed-time: true
+            showOriginalSize: true
+            showBackupSize: true
+            showSavedSpace: true
+            showSavedPercentage: true
+            showElapsedTime: true
 
           # 阶段颜色 / Stage colors
           # white / pink / blue / red / green / yellow / purple
@@ -420,37 +429,37 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
             # bossbar / none
             display: bossbar
 
-          non-initiated:
+          nonInitiated:
             # bossbar / none
             display: none
 
             # all / operators / none
-            audience: all
+            audience: operators
 
           bossbar:
             # progress / notched_6 / notched_10 / notched_12 / notched_20
             style: progress
 
-            text-color: "#FFFFFF"
+            textColor: "#FFFFFF"
 
           progress:
-            show-stage: true
-            show-percentage: true
-            show-processed-size: true
-            show-total-size: true
-            show-speed: true
-            show-elapsed-time: true
-            show-estimated-time: true
+            showStage: true
+            showPercentage: true
+            showProcessedSize: true
+            showTotalSize: true
+            showSpeed: true
+            showElapsedTime: true
+            showEstimatedTime: true
 
           completion:
             enabled: true
             duration: 10s
 
-            show-original-size: true
-            show-backup-size: true
-            show-saved-space: true
-            show-saved-percentage: true
-            show-elapsed-time: true
+            showOriginalSize: true
+            showBackupSize: true
+            showSavedSpace: true
+            showSavedPercentage: true
+            showElapsedTime: true
 
           # 阶段颜色 / Stage colors
           # white / pink / blue / red / green / yellow / purple

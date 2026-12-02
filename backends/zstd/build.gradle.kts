@@ -33,6 +33,16 @@ val staticRoundTrip = tasks.register<JavaExec>("staticRoundTrip") {
     })
 }
 
+tasks.register<JavaExec>("rollbackStress") {
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    description = "Rolls back a synthetic backup with many unique blocks under a bounded heap."
+    classpath = staticRoundTrip.get().classpath
+    mainClass.set("io.github.zct_studio.barusikozako.zstd.DedupCommitChecks")
+    javaLauncher.set(staticRoundTrip.get().javaLauncher)
+    maxHeapSize = "32m"
+    args(providers.gradleProperty("rollbackStressBlocks").getOrElse("20000"))
+}
+
 tasks.register<JavaExec>("stoppedServerFixture") {
     group = LifecycleBasePlugin.VERIFICATION_GROUP
     description = "Archives the dedicated world of an isolated, stopped smoke test."
