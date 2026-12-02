@@ -3,21 +3,12 @@ description: Propose a new feature, workflow improvement, or configuration optio
 title: "[Feature]: "
 type: "Feature"
 body:
-  - type: dropdown
+  - type: input
     id: area
     attributes:
       label: Target Component · 目标模块
-      multiple: true
-      options:
-        - In-game Commands & UX / 游戏内指令与提示
-        - Zstd / Deduplication / Retention / GC / Zstd 后端、去重与保留清理
-        - Online Capture / 在线捕获
-        - Recovery Points & Rollback / 恢复点与回滚
-        - Standalone GUI / CLI / 独立工作站与命令行
-        - JavaAgent / 服务端代理
-        - Exclusion Rules (.gitignore / .pteroignore) / 文件排除规则
-        - Configuration & Documentation / 配置与文档
-        - Other / 其他
+      description: Enter the component or area this request applies to. / 请填写该建议涉及的模块或功能范围。
+      placeholder: "e.g. In-game Commands, Zstd / GC, Online Capture, Recovery, Standalone GUI/CLI, JavaAgent, API"
     validations:
       required: true
 
