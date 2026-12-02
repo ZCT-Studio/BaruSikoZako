@@ -63,19 +63,12 @@ body:
     validations:
       required: true
 
-  - type: dropdown
+  - type: input
     id: backup-mode
     attributes:
       label: Snapshot Layout / Backup Mode · 快照类型 / 备份模式
-      options:
-        - full
-        - incremental
-        - differential
-        - fixed-chunks
-        - cdc
-        - combined traditional + dedup (e.g. incremental_cdc)
-        - recovery point / 恢复点
-        - Unknown / 未知
+      description: Enter the snapshot layout or backup mode (or `recovery point` / `unknown`). / 请填写涉及的快照类型或备份模式（恢复点可填 recovery point，不确定可填 unknown）。
+      placeholder: "e.g. full, incremental, differential, fixed-chunks, cdc, incremental_cdc, recovery point"
     validations:
       required: true
 

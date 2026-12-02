@@ -77,21 +77,12 @@ body:
     validations:
       required: true
 
-  - type: dropdown
+  - type: input
     id: backup-mode
     attributes:
       label: Backup Mode · 备份模式
-      options:
-        - incremental (default / 默认)
-        - full
-        - differential
-        - fixed-chunks
-        - cdc
-        - full_fixed-chunks / incremental_fixed-chunks / differential_fixed-chunks
-        - full_cdc / incremental_cdc / differential_cdc
-        - rebuild
-        - Third-party backend / 第三方后端
-        - N/A
+      description: Enter the configured or invoked backup mode, or N/A if unrelated. / 请填写当前配置或使用的备份模式（如与备份模式无关可填 N/A）。
+      placeholder: "e.g. incremental, full, differential, fixed-chunks, cdc, incremental_cdc"
     validations:
       required: false
 
