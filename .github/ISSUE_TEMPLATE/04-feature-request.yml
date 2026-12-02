@@ -1,0 +1,54 @@
+name: Feature Request / 功能建议
+description: Propose a new feature, workflow improvement, or configuration option. / 提出新功能、使用体验改进或配置项建议。
+title: "[Feature]: "
+type: "Feature"
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Component · 目标模块
+      multiple: true
+      options:
+        - In-game Commands & UX / 游戏内指令与提示
+        - Zstd / Deduplication / Retention / GC / Zstd 后端、去重与保留清理
+        - Online Capture / 在线捕获
+        - Recovery Points & Rollback / 恢复点与回滚
+        - Standalone GUI / CLI / 独立工作站与命令行
+        - JavaAgent / 服务端代理
+        - Exclusion Rules (.gitignore / .pteroignore) / 文件排除规则
+        - Configuration & Documentation / 配置与文档
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case · 需求背景与痛点
+      description: What problem are you trying to solve, and in what server or singleplayer scenario? / 你在什么服务端或单人场景下遇到了什么痛点？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution · 期望方案
+      description: Describe how you envision this working (commands, config keys, UI behaviour, or failure semantics). / 请描述你期望的交互方式、配置语义或失败处理行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Safety Impact · 备选方案与数据安全考量
+      description: Have you considered workarounds? Does this affect backup consistency, restore safety, or storage compatibility? / 是否有替代方案？该功能是否可能影响备份一致性、恢复安全性或仓库格式兼容？
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution · 参与意愿
+      options:
+        - label: I would be willing to help test or submit a PR for this feature. / 我愿意协助测试或为此功能提交 PR。
+          required: false

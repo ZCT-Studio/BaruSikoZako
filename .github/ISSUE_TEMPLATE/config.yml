@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability / 安全漏洞报告
+    url: https://github.com/ZCT-Studio/BaruSikoZako/security/advisories/new
+    about: Privately report security vulnerabilities (such as authorisation bypasses or path traversal) instead of opening a public issue. / 请通过私密渠道报告安全漏洞（如授权绕过、路径穿越等），切勿公开提交。
+  - name: Questions & Usage Help / 使用提问与讨论
+    url: https://github.com/ZCT-Studio/BaruSikoZako/discussions
+    about: Ask usage questions, share backup strategies, or discuss ideas in GitHub Discussions. / 使用咨询、配置经验分享与开放讨论请前往 Discussions。

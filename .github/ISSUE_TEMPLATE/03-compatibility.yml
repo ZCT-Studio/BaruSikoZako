@@ -1,0 +1,62 @@
+name: Compatibility Report / 兼容性报告
+description: Report a conflict or compatibility issue with another mod (e.g. C2ME, Lithium, async chunk/IO mods), loader, server software, or filesystem. / 报告与其他模组（如 C2ME、异步区块/IO 模组）、加载器、服务端核心或文件系统的兼容问题。
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: dropdown
+    id: compat-area
+    attributes:
+      label: Compatibility Area · 兼容性类别
+      options:
+        - World / Chunk / Save Mod (e.g. C2ME, Moonrise, Chunky) / 存档或区块模组
+        - Loader / Mixin Conflict / 加载器或 Mixin 冲突
+        - Server Software (Paper, Purpur, Arclight, etc.) / 服务端核心
+        - Filesystem / OS / Container / 文件系统、系统或容器环境
+        - Other Mod / 其他模组
+    validations:
+      required: true
+
+  - type: input
+    id: third-party
+    attributes:
+      label: Conflicting Mod / Software & Version · 冲突模组 / 软件及版本
+      placeholder: "e.g. C2ME 0.3.x, Paper #256, Docker overlay2"
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: Minecraft, BaruSikoZako, Loader & Java Versions · 环境版本
+      placeholder: "MC 26.3, BaruSikoZako 1.3.2, NeoForge 26.3.x, Java 25"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: consistency
+    attributes:
+      label: Capture Consistency Tested · 已测试的捕获一致性模式
+      options:
+        - Fails in strict only (works in relaxed) / 仅 strict 失败（relaxed 可用）
+        - Fails in both strict and relaxed / strict 与 relaxed 均失败
+        - Fails at startup / Mixin load / 启动或 Mixin 加载阶段即失败
+        - Untested in relaxed / 尚未测试 relaxed
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Behaviour & Minimal Reproduction · 现象与最小复现条件
+      description: Explain what fails (e.g. Mixin apply error, capture timeout, repeated file changes) and whether it reproduces with only BaruSikoZako + the conflicting mod. / 请说明失败现象（如 Mixin 注入失败、捕获超时、文件持续变化等），以及仅保留本模组与冲突模组时是否可复现。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Mixin Audit / Mod List · 日志与模组列表
+      description: Paste relevant `latest.log` / `debug.log` excerpts (including Mixin errors and BaruSikoZako capture warnings). / 请粘贴 `latest.log` / `debug.log` 关键片段（含 Mixin 报错与捕获告警）。
+      render: text
+    validations:
+      required: true

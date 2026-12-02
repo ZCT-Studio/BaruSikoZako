@@ -1,0 +1,127 @@
+name: Data Integrity / Restore Failure · 数据异常或恢复失败
+description: High-priority report for failed verification, corrupted snapshots, rollback/recovery failures, or unexpected block/file deletion. / 高优先级反馈：快照校验失败、归档损坏、回滚/恢复失败或意外文件/数据块丢失。
+title: "[Data/Restore]: "
+labels: ["data-integrity"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **IMPORTANT / 重要提示：**
+        Before taking further actions, **stop the server and make a manual copy of both your world directory and `barusikozako/` repository directory** so evidence and recovery points are preserved.
+        在继续任何操作之前，请**立即停止服务器并手动备份当前世界目录及 `barusikozako/` 仓库目录**，以免覆盖恢复点或现场证据。
+
+  - type: dropdown
+    id: issue-kind
+    attributes:
+      label: Incident Category · 异常类型
+      options:
+        - World rollback failed / 世界回滚失败
+        - Recovery point restore failed / 恢复点恢复失败
+        - Full verification failed (`verify`) / 完整校验失败
+        - Missing or corrupted files after restore / 恢复后文件缺失或损坏
+        - Unexpected snapshot or dedup block deletion (GC / retention) / 意外删除快照或去重块（GC / 保留策略）
+        - Repository locked or stuck pending state / 仓库锁死或残留暂存状态
+        - Other data integrity issue / 其他数据完整性问题
+    validations:
+      required: true
+
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime / Loader · 运行方式 / 加载器
+      options:
+        - Fabric
+        - Quilt
+        - Forge
+        - NeoForge
+        - Standalone GUI
+        - Standalone CLI
+        - JavaAgent
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions (Minecraft, BaruSikoZako, Loader, Java) · 版本信息
+      placeholder: "MC 26.3, BaruSikoZako 1.3.2, Fabric 0.20.1, Java 25"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os-fs
+    attributes:
+      label: OS & Filesystem · 操作系统与文件系统
+      description: Cross-filesystem moves, network shares, and container overlays strongly affect atomic rename & fsync semantics. / 跨文件系统移动、网络共享或容器叠层文件系统会直接影响原子重命名与刷盘行为。
+      options:
+        - Windows (NTFS)
+        - Windows (ReFS / exFAT / FAT32 / Network Share)
+        - Linux (ext4 / xfs / btrfs / zfs)
+        - Linux (Docker / overlayfs / NFS / CIFS)
+        - macOS (APFS)
+        - Other (specify below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backup-mode
+    attributes:
+      label: Snapshot Layout / Backup Mode · 快照类型 / 备份模式
+      options:
+        - full
+        - incremental
+        - differential
+        - fixed-chunks
+        - cdc
+        - combined traditional + dedup (e.g. incremental_cdc)
+        - recovery point / 恢复点
+        - Unknown / 未知
+    validations:
+      required: true
+
+  - type: dropdown
+    id: consistency
+    attributes:
+      label: Snapshot Consistency · 快照一致性等级
+      options:
+        - strict
+        - relaxed
+        - Unknown / 未知
+    validations:
+      required: true
+
+  - type: textarea
+    id: timeline
+    attributes:
+      label: Timeline of Operations · 操作时间线
+      description: List the exact sequence of events leading up to the issue (e.g. backup created, crash/power loss/disk full, GC/retention run, rollback queued, server restarted). / 请按顺序列出事发前后的操作（如创建备份、停电/磁盘满/强退、触发 GC 或保留清理、排队回滚、重启服务端等）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs, Error Messages & Snapshot Metadata · 日志、报错与快照信息
+      description: Include full stack traces from `latest.log` / console, `/barusikozako detail <selector>` output, and whether disk space or file permissions were constrained. / 请附上完整堆栈、`detail` 快照信息，以及是否出现磁盘空间不足、只读权限或杀毒软件占用。
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: configs
+    attributes:
+      label: Relevant Configuration · 相关配置文件
+      description: Paste `server.yml` and `barusikozako_backendzstd.yml` (sanitised). / 请粘贴脱敏后的 `server.yml` 与 `barusikozako_backendzstd.yml`。
+      render: yaml
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Safety Confirmation · 安全确认
+      options:
+        - label: I have made a separate copy of the affected world and backup repository before retrying. / 我已在重试前对受影响的存档和备份仓库做好独立拷贝。
+          required: false
+        - label: I confirmed whether any other backup mod, external sync tool, or manual edit touched the world/repository directory. / 我已确认是否有其他备份模组、网盘同步工具或手动操作同时访问存档/仓库目录。
+          required: true

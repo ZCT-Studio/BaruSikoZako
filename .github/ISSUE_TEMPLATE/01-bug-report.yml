@@ -1,0 +1,145 @@
+name: Bug Report / 缺陷反馈
+description: Report a bug in BaruSikoZako (mod, standalone GUI/CLI, or JavaAgent). / 报告本体模组、独立工作站（GUI/CLI）或 JavaAgent 中的缺陷。
+title: "[Bug]: "
+type: "Bug"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! For **data corruption, missing files, or failed world restoration**, please use the **Data Integrity / Restore Failure** template instead so it can be prioritised.
+        感谢反馈问题！若涉及**存档数据异常、文件丢失或世界恢复/回滚失败**，请改用「数据异常或恢复失败」专项模板以便优先处理。
+
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime / Loader · 运行方式 / 加载器
+      options:
+        - Fabric
+        - Quilt
+        - Forge
+        - NeoForge
+        - Standalone GUI (java -jar / double-click)
+        - Standalone CLI
+        - JavaAgent (Paper / Bukkit / Vanilla)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mc-version
+    attributes:
+      label: Minecraft Version · Minecraft 版本
+      options:
+        - "26.3"
+        - "26.2"
+        - "26.1.2"
+        - "1.21.11"
+        - "1.21.10"
+        - "1.21.1"
+        - "1.20.1"
+        - N/A (Standalone / Offline)
+        - Other (specify in details)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment · 运行环境
+      options:
+        - Dedicated Server / 独立服务端
+        - Singleplayer (Integrated Server) / 单人游戏
+        - LAN World / 局域网联机
+        - Offline / Stopped World / 离线管理已停止存档
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Mod, Loader & Java Versions · 模组、加载器与 Java 版本
+      description: Output of `/barusikozako version` or exact JAR filenames, loader version, and Java version. / 可粘贴 `/barusikozako version` 输出或具体 JAR 文件名、加载器版本与 Java 版本。
+      placeholder: "BaruSikoZako 1.3.2, Fabric Loader 0.20.1, Java 25.0.x"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os-fs
+    attributes:
+      label: OS & Filesystem · 操作系统与文件系统
+      options:
+        - Windows (NTFS)
+        - Windows (ReFS / exFAT / FAT32 / Network Share)
+        - Linux (ext4 / xfs / btrfs / zfs)
+        - Linux (Docker / overlayfs / NFS / CIFS)
+        - macOS (APFS)
+        - Other (specify below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backup-mode
+    attributes:
+      label: Backup Mode · 备份模式
+      options:
+        - incremental (default / 默认)
+        - full
+        - differential
+        - fixed-chunks
+        - cdc
+        - full_fixed-chunks / incremental_fixed-chunks / differential_fixed-chunks
+        - full_cdc / incremental_cdc / differential_cdc
+        - rebuild
+        - Third-party backend / 第三方后端
+        - N/A
+    validations:
+      required: false
+
+  - type: dropdown
+    id: consistency
+    attributes:
+      label: Capture Consistency · 捕获一致性模式
+      options:
+        - strict (default / 默认)
+        - relaxed
+        - Unknown / N/A
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? · 问题描述
+      description: Describe the actual behaviour vs. the expected behaviour clearly. / 请说明实际发生的现象与预期行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce · 复现步骤
+      placeholder: |
+        1. Configure ...
+        2. Run `/barusikozako ...`
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs & Configuration · 相关日志与配置
+      description: Attach relevant excerpts from `latest.log` / crash report and sanitised `server.yml` / `barusikozako_backendzstd.yml`. Remove any sensitive paths or tokens before posting. / 请附上 `latest.log` / 崩溃日志关键片段及脱敏后的相关配置。
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist · 提交前确认
+      options:
+        - label: I have checked existing issues and the latest release notes to avoid duplicates. / 我已搜索现有 Issue 并核对最新版本的更新日志。
+          required: true
+        - label: I have removed sensitive information (tokens, private paths, player IPs) from logs and configs. / 我已清理日志和配置中的敏感信息。
+          required: true

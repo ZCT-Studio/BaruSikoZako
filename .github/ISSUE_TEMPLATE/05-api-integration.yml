@@ -1,0 +1,54 @@
+name: Public API, Backend SPI & Integration · API / SPI 与第三方集成
+description: Feedback, bug reports, or design proposals for `barusikozako_api`, custom `BackendProvider` implementations, lifecycle hooks, or observation events. / 针对公共 API（`barusikozako_api`）、自定义存储后端 SPI、生命周期钩子或观察事件的反馈与提案。
+title: "[API/SPI]: "
+labels: ["api"]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Integration Surface · 涉及接口面
+      multiple: true
+      options:
+        - BackupService (submit / query / cancel)
+        - BackupLifecycleHook (before / after / offline recovery)
+        - Observation Events (BackupService.subscribeEvents)
+        - GameContext & ServerEventListener
+        - BackendProvider / ManagedRepository SPI
+        - ServiceLoader / Loader Entrypoint Discovery
+        - Integration Authorisation (api.yml)
+        - Binary / Source Compatibility / 二进制或源码兼容
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: API, Mod, Loader & Java Versions · 版本信息
+      placeholder: "barusikozako_api 1.3.2, BaruSikoZako 1.3.2, Fabric 26.3, Java 25"
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Integration Goal / Issue Details · 集成场景或问题详情
+      description: Describe what your integration or custom backend is doing, what failed or is missing, and any thread-safety or authorisation constraints. / 请描述你的扩展或后端实现场景、遇到的缺陷或缺失能力，以及线程安全或授权相关需求。
+    validations:
+      required: true
+
+  - type: textarea
+    id: snippet
+    attributes:
+      label: Minimal Code Example / Stack Trace · 最小代码示例或堆栈
+      description: Provide a minimal snippet, entrypoint declaration, or exception stack trace. / 请提供最小复现代码、入口声明或异常堆栈。
+      render: java
+    validations:
+      required: false
+
+  - type: textarea
+    id: api-config
+    attributes:
+      label: Sanitised `api.yml` (if authorisation-related) · 脱敏后的 `api.yml`（若涉及授权）
+      render: yaml
+    validations:
+      required: false
