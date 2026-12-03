@@ -19,27 +19,17 @@ Sections appear in this order when applicable: **Added / 新增**, **Changed / �
 
 ## [Unreleased / 未发布]
 
+## [1.5.0] - 2026-12-03
+
 ### Added / 新增
 
 - Added `BackupService.pendingRollback()` (`PendingRollback`), `BackupService.requestRollbackRestart()` / `requestRollbackRestart(boolean immediate)` (`RestartResult`), and `BackupEvent.Kind` values `ROLLBACK_RESTART_REQUESTED`, `ROLLBACK_RESTART_CANCELLED`, and `ROLLBACK_RESTART_FAILED`.
 <br> 在 `BackupService` 中新增 `pendingRollback()`（`PendingRollback`）与 `requestRollbackRestart()` / `requestRollbackRestart(boolean immediate)`（`RestartResult`）接口，并在 `BackupEvent.Kind` 中新增 `ROLLBACK_RESTART_REQUESTED`、`ROLLBACK_RESTART_CANCELLED` 与 `ROLLBACK_RESTART_FAILED` 审计事件。
+  - [GitHub#21]
 
 ### Security / 安全
 
 - Blocked modifying rollback restart strategy and script path configuration keys through `BackupService.updateConfiguration`.
 <br> 禁止通过 `BackupService.updateConfiguration` 修改回滚重启策略及重启脚本路径配置项。
 
-## [1.4.0] - 2026-12-02
-
-### Added / 新增
-
-- Added `CDC`, `FULL_FIXED_CHUNKS`, `INCREMENTAL_FIXED_CHUNKS`, `DIFFERENTIAL_FIXED_CHUNKS`, `FULL_CDC`, `INCREMENTAL_CDC`, and `DIFFERENTIAL_CDC` to `BackupRequest.BackupMode` (appended after existing constants to preserve ordinals; prefer `name()` over `ordinal()`), and matching values (plus `FIXED_CHUNKS`) to `BackupService.SnapshotLayout`.
-<br> 在 `BackupRequest.BackupMode` 中新增 `CDC`、`FULL_FIXED_CHUNKS`、`INCREMENTAL_FIXED_CHUNKS`、`DIFFERENTIAL_FIXED_CHUNKS`、`FULL_CDC`、`INCREMENTAL_CDC` 与 `DIFFERENTIAL_CDC`（追加在原有常量之后以保持序数兼容，仍建议使用 `name()` 而非 `ordinal()`），并在 `BackupService.SnapshotLayout` 中新增对应布局值（含 `FIXED_CHUNKS`）。
-
-### Changed / 变更
-
-- Differential backup modes (`DIFFERENTIAL`, `DIFFERENTIAL_FIXED_CHUNKS`, `DIFFERENTIAL_CDC`) in `BackupRequest.Backup` now accept an optional baseline instead of requiring one, allowing automatic latest-full selection.
-<br> `BackupRequest.Backup` 中的差异备份模式（`DIFFERENTIAL`、`DIFFERENTIAL_FIXED_CHUNKS`、`DIFFERENTIAL_CDC`）现在支持可选基线，留空时由后端自动选择最新全量基线。
-
->**_This Changelog is AIGC and verified_**
-><br>**_本次更新日志为AI生成内容，并且经过验证_**
+[GitHub#21]: https://github.com/ZCT-Studio/BaruSikoZako/issues/21

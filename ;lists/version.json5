@@ -1,18 +1,18 @@
 {
   mod: {
-    version: "1.4.0",
-    api_version: "1.4.0",
+    version: "1.5.0",
+    api_version: "1.5.0",
     overrides: {
     },
   },
   api: {
-    version: "1.4.0",
+    version: "1.5.0",
     overrides: {
     },
   },
   backend: {
     zstd: {
-      version: "1.5.0",
+      version: "1.5.1",
       overrides: {
       },
     },
