@@ -51,7 +51,7 @@ public final class ZstdProvider implements BackendProvider {
 
         // 去重快照块
         map.put("dedup.isolatePools", "false");
-        map.put("dedup.verifyExistingOnWrite", "false");
+        map.put("dedup.verifyExistingOnWrite", "true");
         map.put("dedup.fixed-chunks.maxFullBackups", "0");
         map.put("dedup.fixed-chunks.chunkSize", "256KB");
         map.put("dedup.fixed-chunks.deduplication", "true");
@@ -175,7 +175,7 @@ public final class ZstdProvider implements BackendProvider {
             baseline);
 
         boolean isolatePools = bool(values, "dedup.isolatePools", false);
-        boolean verifyExistingOnWrite = bool(values, "dedup.verifyExistingOnWrite", false);
+        boolean verifyExistingOnWrite = bool(values, "dedup.verifyExistingOnWrite", true);
         int fixedChunkBytes = boundedChunkBytes(values, "dedup.fixed-chunks.chunkSize", "256KB");
         var fixedChunks = new ZstdMode.DedupPolicy(
             ZstdMode.DedupKind.FIXED_CHUNKS,

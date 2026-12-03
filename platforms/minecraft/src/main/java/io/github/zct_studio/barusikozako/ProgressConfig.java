@@ -541,7 +541,8 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
             failure: red
             uncertain: yellow
 
-        # 回滚自动重启倒计时 / Rollback auto-restart countdown
+        # 回滚自动重启倒计时
+        # Rollback auto-restart countdown
         rollback:
           bossbar:
             # progress / notched_6 / notched_10 / notched_12 / notched_20

@@ -15,6 +15,11 @@ Please read [CHANGELOG.README.md](CHANGELOG.README.md)!
 - Added a rebindable shortcut for opening the backup manager in singleplayer, bound to semicolon by default and listed in its own BaruSikoZako category.
 <br> 新增单人游戏备份管理快捷键，默认绑定分号，可在按键设置的 BaruSikoZako 分类中修改。
 
+### Changed / 变更
+
+- Changed `dedup.verifyExistingOnWrite` in `barusikozako_backendzstd.yml` to default to `true`, so existing deduplicated blocks are re-verified on write hits by default.
+<br> 将 `barusikozako_backendzstd.yml` 中的 `dedup.verifyExistingOnWrite` 默认值改为 `true`，默认在写入命中已有去重块时重新校验数据块完整性。
+
 ### Fixed / 修复
 
 - Fixed rollback restart handling when a countdown already exists or singleplayer reopening fails, and kept cancellation of queued recoveries available from the backup screen.
@@ -23,7 +28,6 @@ Please read [CHANGELOG.README.md](CHANGELOG.README.md)!
 <br> 修复 Windows 重启参数文件路径含空格时的启动问题，启动后清理临时参数文件。Linux 和 macOS 的重启脚本预检现在会检查执行权限。
 - Cleaned abandoned offline backup staging directories while holding the staging lock.
 <br> 离线备份会在持有暂存锁时清理崩溃遗留的暂存目录。
-
 - Isolated the standalone workstation staging directory per world with a cross-process lock so concurrent backups of different worlds under the same game root no longer delete each other's staging files, and concurrent backups of the same world fail clearly.
 <br> 为独立工作站的暂存目录按存档隔离并增加跨进程锁，修复同一游戏根目录下并发备份不同存档时后启动任务误删前一个任务暂存文件的问题，并对同一存档的并发备份给出明确占用提示。
 

@@ -814,6 +814,9 @@ public final class StaticRoundTrip {
         require("6h".equals(defaults.get("gcIntervalSeconds")), "default gcIntervalSeconds must be 6h");
         require("0".equals(defaults.get("retention.maxAgeSeconds")), "default retention.maxAgeSeconds must be 0");
         require("false".equals(defaults.get("retention.strictAgeDeletion")), "default retention.strictAgeDeletion must be false");
+        require("true".equals(defaults.get("dedup.verifyExistingOnWrite")), "default dedup.verifyExistingOnWrite must be true");
+        require(ZstdMode.DedupPolicy.DEFAULT_FIXED.verifyExistingOnWrite(), "DEFAULT_FIXED.verifyExistingOnWrite must be true");
+        require(ZstdMode.DedupPolicy.DEFAULT_CDC.verifyExistingOnWrite(), "DEFAULT_CDC.verifyExistingOnWrite must be true");
         require("256KB".equals(defaults.get("dedup.fixed-chunks.chunkSize")), "fixed-chunks default size must be 256KB");
         require("SHA-256".equals(defaults.get("dedup.fixed-chunks.hashAlgorithm")), "fixed-chunks hash default must be SHA-256");
         require("true".equals(defaults.get("dedup.fixed-chunks.deduplication")), "dedup default must be true");

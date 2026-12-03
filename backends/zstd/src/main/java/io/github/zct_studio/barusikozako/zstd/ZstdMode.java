@@ -213,10 +213,10 @@ public final class ZstdMode {
                               boolean isolatePools, boolean verifyExistingOnWrite) {
         public static final DedupPolicy DEFAULT_FIXED = new DedupPolicy(
             DedupKind.FIXED_CHUNKS, 0, 256_000, 256_000, 256_000, 256_000,
-            true, HashAlgorithm.SHA_256, true, true, 0, 0, 0, false, false);
+            true, HashAlgorithm.SHA_256, true, true, 0, 0, 0, false, true);
         public static final DedupPolicy DEFAULT_CDC = new DedupPolicy(
             DedupKind.CDC, 0, 256_000, 64_000, 256_000, 1_000_000,
-            true, HashAlgorithm.SHA_256, true, true, 0, 0, 0, false, false);
+            true, HashAlgorithm.SHA_256, true, true, 0, 0, 0, false, true);
 
         public DedupPolicy {
             Objects.requireNonNull(kind);
