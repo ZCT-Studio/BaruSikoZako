@@ -3,7 +3,7 @@
   "minVersion": "0.8.5",
   "package": "io.github.zct_studio.barusikozako.mixin",
   "server": ["DedicatedStartupMixin"],
-  "client": ["ClientStorageRestore"],
+  "client": ["ClientStorageRestore", "PauseScreenMixin", "WorldBackupEntryMixin", "BackupKeyOptionsMixin", "BackupKeyInputMixin", "LegacyKeyCategoryMixin"],
   "mixins": [
     "EmptyServerCaptureMixin",
     "RollbackLoginGuard",

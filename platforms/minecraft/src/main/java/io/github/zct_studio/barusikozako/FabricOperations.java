@@ -69,7 +69,7 @@ final class FabricOperations implements BackupApiHost.Operations {
         this.capture = capture;
         this.backend = backend;
         this.restoreAvailable = restoreAvailable;
-        this.server = java.util.Objects.requireNonNull(server);
+        this.server = server;
         this.restartController = restartController;
         this.repository = ServerRepository.forBackend(config.backendKeyword(), world);
     }
@@ -142,7 +142,7 @@ final class FabricOperations implements BackupApiHost.Operations {
     @Override
     public java.util.Map<String, String> runtimeMetadata() {
         var metadata = new java.util.LinkedHashMap<String, String>();
-        var running = server.get();
+        var running = server == null ? null : server.get();
         metadata.put("gameVersion", running == null ? "unknown" : running.getServerVersion());
         metadata.put("modVersion", LoaderBridge.productVersion());
         var keyword = config.backendKeyword();
@@ -192,7 +192,7 @@ final class FabricOperations implements BackupApiHost.Operations {
     public java.util.concurrent.CompletionStage<Integer> sendMessage(
             String source, BackupService.MessageTarget target, String message,
             Optional<BackupService.BackupOperator> executor) {
-        var running = server.get();
+        var running = server == null ? null : server.get();
         if (running == null || message == null) {
             return java.util.concurrent.CompletableFuture.completedStage(0);
         }
@@ -401,6 +401,15 @@ final class FabricOperations implements BackupApiHost.Operations {
 
     @Override
     public TaskResult run(BackupRequest request, BackupApiHost.TaskControl control) throws IOException {
+        if (server == null) {
+            try (var ignored = WorldStartupGate.lockOfflineClientWorld(world)) {
+                return runOperation(request, control);
+            }
+        }
+        return runOperation(request, control);
+    }
+
+    private TaskResult runOperation(BackupRequest request, BackupApiHost.TaskControl control) throws IOException {
         if (request instanceof BackupRequest.Backup backup)
             return backup.mode() == BackupRequest.BackupMode.REBUILD ? rebuild(backup, control) : backup(backup, control);
         if (request instanceof BackupRequest.Delete delete) {
@@ -531,7 +540,7 @@ final class FabricOperations implements BackupApiHost.Operations {
         var bytes = new java.util.concurrent.atomic.AtomicLong();
         try {
             var view = captured;
-            var snapshot = new Snapshot(UUID.randomUUID(), Instant.now(), request.sourceId(), config.consistency(),
+            var snapshot = new Snapshot(UUID.randomUUID(), Instant.now(), request.sourceId(), server == null ? io.github.zct_studio.barusikozako.backend.Consistency.STRICT : config.consistency(),
                 Optional.of(new Snapshot.Trigger(trigger.source(), trigger.reason(), trigger.metadata())));
             if (!canonical.equals(ServerRepository.checkPath(repository, world)))
                 throw new IOException("Repository path changed during capture");

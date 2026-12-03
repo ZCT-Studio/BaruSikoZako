@@ -17,7 +17,6 @@ val target = Properties().apply {
 }
 val minecraftVersion = requireNotNull(target.getProperty("fabric.development.minecraft"))
 val runtimeMinecraft = parent!!.name.removePrefix("mc").replace('_', '.')
-val fabricApiVersion = requireNotNull(target.getProperty("fabric.runtime.api.$minecraftVersion"))
 val runtimeApiVersion = requireNotNull(target.getProperty("fabric.runtime.api.$runtimeMinecraft")) {
     "Unsupported Fabric target: $runtimeMinecraft"
 }
@@ -49,7 +48,7 @@ tasks.processResources {
 }
 
 dependencies {
-    minecraft("com.mojang:minecraft:$minecraftVersion")
+    minecraft("com.mojang:minecraft:$runtimeMinecraft")
     implementation("net.fabricmc:fabric-loader:${libs.versions.fabric.loader.get()}")
 
     for (module in runtimeProjects) {
@@ -57,9 +56,10 @@ dependencies {
         implementation(dependency)
         include(dependency)
     }
-    for (module in listOf("fabric-api-base", "fabric-command-api-v2", "fabric-lifecycle-events-v1")) {
-        implementation(fabricApi.module(module, fabricApiVersion))
-        include(fabricApi.module(module, runtimeApiVersion))
+    for (module in listOf("fabric-api-base", "fabric-command-api-v2", "fabric-lifecycle-events-v1", "fabric-resource-loader-v1")) {
+        val dependency = fabricApi.module(module, runtimeApiVersion)
+        implementation(dependency)
+        include(dependency)
     }
     compileOnly(project(":api:common"))
     implementation(libs.snakeyaml)

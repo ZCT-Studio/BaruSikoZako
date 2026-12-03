@@ -20,7 +20,10 @@ dependencyResolutionManagement {
     repositories {
         mavenCentral()
         maven("https://maven.minecraftforge.net/") {
-            content { includeModule("net.minecraftforge", "srgutils") }
+            content {
+                includeModule("net.minecraftforge", "srgutils")
+                includeModule("net.minecraftforge", "ForgeAutoRenamingTool")
+            }
         }
     }
 }

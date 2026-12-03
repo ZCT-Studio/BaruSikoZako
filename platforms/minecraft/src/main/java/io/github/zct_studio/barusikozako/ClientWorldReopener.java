@@ -41,6 +41,18 @@ final class ClientWorldReopener {
 
     private ClientWorldReopener() {}
 
+    static boolean openOfflineWorld(String worldName) {
+        try {
+            var mcClass = requireClass(MINECRAFT_CLASSES);
+            Object mc = invokeNoArg(mcClass, null, "getInstance", "m_91087_", "method_1551");
+            openWorld(mcClass, mc, worldName);
+            return true;
+        } catch (Exception failure) {
+            LOG.log(System.Logger.Level.WARNING, "Could not open offline world after queuing rollback", failure);
+            return false;
+        }
+    }
+
     static boolean isSupported() {
         return findClass(false, MINECRAFT_CLASSES) != null;
     }
@@ -50,56 +62,66 @@ final class ClientWorldReopener {
      * 若离线恢复在 ClientStorageRestore 中失败，原版 WorldOpenFlows 会中止加载并展示错误界面，
      * 绝不会加载不安全状态的存档。
      */
-    static boolean reopenWorld(MinecraftServer server, String worldName) {
+    static CompletableFuture<Boolean> reopenWorld(MinecraftServer server, String worldName) {
+        var completion = new CompletableFuture<Boolean>().completeOnTimeout(false, 45, java.util.concurrent.TimeUnit.SECONDS);
         try {
-            Class<?> mcClass = findClass(true, MINECRAFT_CLASSES);
-            if (mcClass == null) return false;
+            Class<?> mcClass = requireClass(MINECRAFT_CLASSES);
             Object mc = invokeNoArg(mcClass, null, "getInstance", "m_91087_", "method_1551");
-            if (mc == null) return false;
-            Runnable task = () -> {
+            if (mc == null) {
+                completion.complete(false);
+                return completion;
+            }
+            invokeExecute(mcClass, mc, () -> {
+                if (completion.isDone()) return;
                 try {
                     LOG.log(System.Logger.Level.INFO, "Disconnecting singleplayer world {0} for rollback reopen", worldName);
                     disconnectToTitle(mcClass, mc);
-                    // 等待集成服务端与异步任务彻底停止、句柄释放后再触发 WorldOpenFlows
-                    CompletableFuture.runAsync(() -> waitServerStoppedAndReopen(mcClass, mc, server, worldName));
-                } catch (Throwable failure) {
+                    CompletableFuture.runAsync(() -> waitServerStoppedAndReopen(mcClass, mc, server, worldName, completion));
+                } catch (Exception | LinkageError failure) {
                     LOG.log(System.Logger.Level.WARNING, "Could not exit singleplayer world for rollback", failure);
+                    completion.complete(false);
                 }
-            };
-            invokeExecute(mcClass, mc, task);
-            return true;
-        } catch (Throwable failure) {
+            });
+        } catch (Exception | LinkageError failure) {
             LOG.log(System.Logger.Level.WARNING, "Singleplayer world reopen bridge failed", failure);
-            return false;
+            completion.complete(false);
         }
+        return completion;
     }
 
-    private static void waitServerStoppedAndReopen(Class<?> mcClass, Object mc, MinecraftServer oldServer, String worldName) {
+    private static void waitServerStoppedAndReopen(Class<?> mcClass, Object mc, MinecraftServer oldServer,
+                                                    String worldName, CompletableFuture<Boolean> completion) {
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
-        while (System.nanoTime() < deadline) {
-            if (!oldServer.isRunning() && oldServer.isStopped()) break;
+        while (!oldServer.isStopped() && !completion.isDone() && System.nanoTime() < deadline) {
             try {
                 Thread.sleep(50);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
+                completion.complete(false);
                 return;
             }
         }
+        if (completion.isDone()) return;
         if (!oldServer.isStopped()) {
             LOG.log(System.Logger.Level.WARNING, "Timed out waiting for integrated server shutdown; aborting auto-reopen");
+            completion.complete(false);
             return;
         }
         try {
             invokeExecute(mcClass, mc, () -> {
+                if (completion.isDone()) return;
                 try {
                     LOG.log(System.Logger.Level.INFO, "Reopening singleplayer world {0} after rollback", worldName);
                     openWorld(mcClass, mc, worldName);
-                } catch (Throwable failure) {
+                    completion.complete(true);
+                } catch (Exception | LinkageError failure) {
                     LOG.log(System.Logger.Level.WARNING, "Could not reopen singleplayer world after rollback", failure);
+                    completion.complete(false);
                 }
             });
-        } catch (Throwable failure) {
+        } catch (Exception | LinkageError failure) {
             LOG.log(System.Logger.Level.WARNING, "Could not schedule singleplayer world reopen on client thread", failure);
+            completion.complete(false);
         }
     }
 

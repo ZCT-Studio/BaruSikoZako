@@ -30,6 +30,8 @@ val apiVersion = requireNotNull(compatibility.getProperty("fabric.legacy.api.$ga
 }
 val runtimeProjects = listOf(":engine:mod-runtime", ":platforms:spi", ":backends:spi", ":engine:core")
 val runtimeJava = if (game == "1.20.1") 17 else 21
+val resourceLoader = if (game == "1.20.1" || game == "1.21.1") "fabric-resource-loader-v0"
+    else "fabric-resource-loader-v1"
 
 base.archivesName.set("barusikozako-fabric-$game-development")
 
@@ -47,7 +49,7 @@ dependencies {
     minecraft("com.mojang:minecraft:$game")
     mappings(loom.officialMojangMappings())
     modImplementation("net.fabricmc:fabric-loader:${libs.versions.fabric.loader.get()}")
-    for (name in listOf("fabric-api-base", "fabric-command-api-v2", "fabric-lifecycle-events-v1")) {
+    for (name in listOf("fabric-api-base", "fabric-command-api-v2", "fabric-lifecycle-events-v1", resourceLoader)) {
         val module = fabricApi.module(name, apiVersion)
         modImplementation(module)
         include(module)

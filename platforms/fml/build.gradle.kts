@@ -3,6 +3,7 @@ import io.github.zct_studio.barusikozako.buildlogic.CollectNotices
 import io.github.zct_studio.barusikozako.buildlogic.JarMerge
 import io.github.zct_studio.barusikozako.buildlogic.MinecraftSourcesPlugin
 import io.github.zct_studio.barusikozako.buildlogic.PrepareFmlRuntime
+import io.github.zct_studio.barusikozako.buildlogic.PrepareMojangClient
 import io.github.zct_studio.barusikozako.buildlogic.PublishProductJar
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import org.gradle.api.file.RegularFile
@@ -57,6 +58,10 @@ val forgeMappingTools = configurations.create("forgeMappingTools") {
     isCanBeConsumed = false
     isTransitive = false
 }
+val clientRenamer = configurations.create("clientRenamer") {
+    isCanBeConsumed = false
+    isTransitive = false
+}
 
 dependencies {
     add(hostLibraries.name, libs.snakeyaml)
@@ -75,11 +80,14 @@ dependencies {
         add(backendLibraries.name, libs.commons.lang3)
         add(backendLibraries.name, "commons-io:commons-io:2.20.0")
     }
-    if (forgeSrg && !apiOnly) {
-        add(forgeMappingTools.name, "net.minecraftforge:srgutils:0.5.6")
+    if (legacyMinecraft && !apiOnly) {
+        add(clientRenamer.name, "net.minecraftforge:ForgeAutoRenamingTool:0.1.22:all")
         for (artifact in listOf("asm", "asm-analysis", "asm-commons", "asm-tree", "asm-util")) {
             add(legacyAsm.name, "org.ow2.asm:$artifact:9.10.1")
         }
+    }
+    if (forgeSrg && !apiOnly) {
+        add(forgeMappingTools.name, "net.minecraftforge:srgutils:0.5.6")
     }
 }
 
@@ -341,9 +349,32 @@ for ((loader, version) in versions) {
     val srgTools = layout.buildDirectory.dir("forgeSrg")
     val mappings = srgTools.map { it.file("official-to-srg.tsrg") }
     val namedGame = srgTools.map { it.file("server-named.jar") }
+    val namedClient = srgTools.map { it.file("client-named.jar") }
     val refmap = srgTools.map { it.file("barusikozako.refmap.json") }
-    val fartClasspath = files(legacyAsm,
-        libraryDir.resolve("net/minecraftforge/ForgeAutoRenamingTool/0.1.22/ForgeAutoRenamingTool-0.1.22-all.jar"))
+    val obfuscatedClient = legacyMinecraft
+    val mojangClientTask = if (!apiOnly) {
+        val sharedKey = "prepareMojangClient_${minecraft.replace('.', '_')}"
+        val existing = rootProject.extensions.extraProperties.properties[sharedKey]
+        if (existing is TaskProvider<*>) {
+            @Suppress("UNCHECKED_CAST")
+            existing as TaskProvider<PrepareMojangClient>
+        } else {
+            val clientCacheDir = rootProject.layout.projectDirectory.dir(".gradle/fml-runtime/$minecraft/client")
+            val created = rootProject.tasks.register<PrepareMojangClient>(sharedKey) {
+                minecraftVersion.set(minecraft)
+                needsMappings.set(obfuscatedClient)
+                offline.set(gradle.startParameter.isOffline)
+                cacheDirectory.set(clientCacheDir)
+                clientJar.set(clientCacheDir.file("client.jar"))
+                if (obfuscatedClient) {
+                    clientMappings.set(clientCacheDir.file("client_mappings.txt"))
+                }
+            }
+            rootProject.extensions.extraProperties.set(sharedKey, created)
+            created
+        }
+    } else null
+    val fartClasspath = files(legacyAsm, clientRenamer)
     val mappingLibraries = otherLibraries.filter { library ->
         library.name.startsWith("datafixerupper-") || library.name.startsWith("fastutil-") ||
             library.name.startsWith("guava-") || library.name.startsWith("brigadier-") ||
@@ -357,14 +388,15 @@ for ((loader, version) in versions) {
         val srg = libraryDir.resolve("de/oceanlabs/mcp/mcp_config/$mcp/mcp_config-$mcp-mappings-merged.txt")
         val source = fmlSource.resolve("tools/ForgeMappings.java")
         val compose = tasks.register<Exec>("composeForgeMappings") {
-            dependsOn(runtimePreparation)
-            inputs.files(source, official, srg)
+            dependsOn(runtimePreparation, mojangClientTask!!)
+            val clientMap = mojangClientTask.flatMap { it.clientMappings }
+            inputs.files(source, clientMap, official, srg)
             inputs.files(forgeMappingTools).withPropertyName("mappingToolClasspath")
             outputs.file(mappings)
             doFirst {
                 mappings.get().asFile.parentFile.mkdirs()
                 commandLine(launcher.get().executablePath.asFile, "-cp", forgeMappingTools.asPath, source,
-                    official, srg, mappings.get().asFile)
+                    clientMap.get().asFile, official, srg, mappings.get().asFile)
             }
         }
         tasks.register<JavaExec>("prepareNamedForgeCompileInput") {
@@ -381,8 +413,34 @@ for ((loader, version) in versions) {
             }
         }
     } else null
-    val serverClasspath = (if (namedGameTask != null) files(namedGame).builtBy(namedGameTask) else files()) +
-        files(patched) + otherLibraries
+    val namedClientTask = if (!apiOnly && obfuscatedClient && mojangClientTask != null) {
+        val clientJar = mojangClientTask.flatMap { it.clientJar }
+        val clientMap = mojangClientTask.flatMap { it.clientMappings }
+        tasks.register<JavaExec>("prepareNamedClientCompileInput") {
+            dependsOn(runtimePreparation, mojangClientTask)
+            javaLauncher.set(launcher)
+            classpath = fartClasspath
+            mainClass.set("net.minecraftforge.fart.Main")
+            inputs.files(clientMap, clientJar, mappingLibraries)
+            outputs.file(namedClient)
+            doFirst {
+                namedClient.get().asFile.parentFile.mkdirs()
+                args("--input", clientJar.get().asFile, "--output", namedClient.get().asFile,
+                    "--names", clientMap.get().asFile, "--reverse", "--threads", "2")
+                args(mappingLibraries.map { "--lib=${it.absolutePath}" })
+            }
+        }
+    } else null
+    val clientCompileInput = when {
+        namedClientTask != null -> files(namedClient).builtBy(namedClientTask)
+        mojangClientTask != null -> files(mojangClientTask.flatMap { it.clientJar }).builtBy(mojangClientTask)
+        else -> files()
+    }
+    val serverClasspath = if (namedGameTask != null) {
+        files(namedGame).builtBy(namedGameTask) + clientCompileInput + files(patched) + otherLibraries
+    } else {
+        files(patched) + clientCompileInput + otherLibraries
+    }
     val toml = if (loader == "neoforge") "neoforge.mods.toml" else "mods.toml"
     val forgePack = if (loader == "forge") {
         // 格式范围与各版本 Forge 官方包一致，Forge 会在客户端和服务端读取此元数据
@@ -564,11 +622,11 @@ for ((loader, version) in versions) {
             classpath = fartClasspath
             mainClass.set("net.minecraftforge.fart.Main")
             val input = named.flatMap { it.archiveFile }
-            inputs.files(input, mappings, namedGame, mappingLibraries)
+            inputs.files(input, mappings, namedGame, namedClient, mappingLibraries)
             outputs.file(output)
             doFirst {
                 args("--input", input.get().asFile, "--output", output.get().asFile, "--names", mappings.get().asFile,
-                    "--lib", namedGame.get().asFile, "--threads", "2")
+                    "--lib", namedGame.get().asFile, "--lib", namedClient.get().asFile, "--threads", "2")
                 args(mappingLibraries.map { "--lib=${it.absolutePath}" })
             }
         }

@@ -75,6 +75,31 @@ public final class WorldStartupGate implements RestoreWindow {
         clientWindow(target).restoreBeforeAccess(false);
     }
 
+    static synchronized Path offlineClientWorld(String name) throws IOException {
+        var saves = LoaderBridge.configDirectory().toAbsolutePath().normalize().resolveSibling("saves").toRealPath();
+        var relative = saves.getFileSystem().getPath(name);
+        if (relative.isAbsolute() || relative.getParent() != null || name.isBlank() || name.equals(".") || name.equals("..")) {
+            throw new IOException("Invalid singleplayer world name");
+        }
+        var world = saves.resolve(relative);
+        requireUnaliasedWorld(world);
+        if (!Files.isDirectory(world) || net.minecraft.util.DirectoryLock.isLocked(world)) {
+            throw new IOException("The world is missing or in use");
+        }
+        if (clientLock == null) {
+            clientLock = acquire(saves, saves.resolve(".barusikozako-worlds.lock"));
+        }
+        if (!canRestoreClientWorld(world)) throw new IOException("Singleplayer save directory is not locked");
+        return world;
+    }
+
+    static synchronized net.minecraft.util.DirectoryLock lockOfflineClientWorld(Path world) throws IOException {
+        if (!canRestoreClientWorld(world)) throw new IOException("Singleplayer save directory is not locked");
+        requireUnaliasedWorld(world);
+        if (!Files.isDirectory(world)) throw new IOException("The world no longer exists");
+        return net.minecraft.util.DirectoryLock.create(world);
+    }
+
     static synchronized boolean canRestoreClientWorld(Path world) {
         return clientLock != null && clientLock.lock.isValid() && clientLock.target.equals(world.getParent());
     }

@@ -29,8 +29,7 @@ final class WorldCapture implements io.github.zct_studio.barusikozako.platform.C
     enum Edge { TICK_START, TICK_END, EMPTY_PAUSE }
 
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(WorldCapture.class);
-    private static FileLock stageLifetime;
-    private static Path ownedStagingParent;
+    private static final java.util.Map<Path, FileLock> stagingLocks = new java.util.HashMap<>();
     private final Path world;
     private final Path stagingParent;
     private final ServerConfig config;
@@ -61,10 +60,10 @@ final class WorldCapture implements io.github.zct_studio.barusikozako.platform.C
         LOG.info("Capture strategy: {}", reflink == null ? "Java copy" : "XFS file clone with Java fallback");
     }
 
-    private static synchronized void ownStagingParent(Path parent) throws IOException {
-        if (stageLifetime != null) {
-            if (!parent.equals(ownedStagingParent) || !stageLifetime.isValid())
-                throw new IOException("Capture staging directory changed during this process");
+    static synchronized void ownStagingParent(Path parent) throws IOException {
+        var existing = stagingLocks.get(parent);
+        if (existing != null) {
+            if (!existing.isValid()) throw new IOException("Capture staging lock is no longer valid");
             return;
         }
         var file = FileChannel.open(parent.resolve(".capture.lock"), StandardOpenOption.WRITE,
@@ -73,8 +72,7 @@ final class WorldCapture implements io.github.zct_studio.barusikozako.platform.C
             var lock = file.tryLock();
             if (lock == null) throw new IOException("Capture staging is already in use");
             StagedDirectoryView.cleanupAbandoned(parent);
-            stageLifetime = lock;
-            ownedStagingParent = parent;
+            stagingLocks.put(parent, lock);
         } catch (IOException | RuntimeException failure) {
             try {
                 file.close();
@@ -146,6 +144,11 @@ final class WorldCapture implements io.github.zct_studio.barusikozako.platform.C
         } finally {
             pending.compareAndSet(request, null);
         }
+    }
+
+    boolean isCapturing() {
+        var request = pending.get();
+        return request != null && !request.result.isDone();
     }
 
     void tick(MinecraftServer server, Edge edge) {

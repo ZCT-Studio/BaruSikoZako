@@ -17,6 +17,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import net.minecraft.network.chat.Component;
@@ -35,6 +36,8 @@ import net.minecraft.world.BossEvent;
  */
 public final class RollbackRestartController {
     private static final System.Logger LOG = System.getLogger("BaruSikoZako");
+    private static final String RELAUNCH_ARG_PROPERTY = "barusikozako.internal.relaunchArgFile";
+    private static final String RELAUNCH_ARG_PREFIX = "barusikozako-relaunch-";
     private static final long FAILURE_DISPLAY_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static volatile RollbackRestartController current;
 
@@ -59,6 +62,7 @@ public final class RollbackRestartController {
         final List<String> relaunchCommand;
         final String actor;
         boolean executing;
+        CompletableFuture<Boolean> reopen;
 
         ActiveCountdown(EffectiveMode mode, long deadlineNanos, long totalNanos, boolean kickOtherPlayers,
                         UUID initiatorId, Path scriptPath, List<String> relaunchCommand,
@@ -110,6 +114,18 @@ public final class RollbackRestartController {
         if (cfg == null) return false;
         if (!server.isDedicatedServer()) return cfg.singleplayerAutoRestart();
         return cfg.serverRestartMode() != ServerConfig.RestartMode.DISABLED;
+    }
+
+    boolean hasRestartRequest() {
+        return active != null;
+    }
+
+    CompletableFuture<BackupService.RestartResult> requestImmediateReopen(String actor, UUID initiatorId) throws IOException {
+        synchronized (WorldStartupGate.class) {
+            var result = request(actor, initiatorId, true);
+            if (result != BackupService.RestartResult.REQUESTED) return CompletableFuture.completedFuture(result);
+            return active.reopen.thenApply(reopened -> reopened ? result : BackupService.RestartResult.FAILED);
+        }
     }
 
     /** 请求启动回滚安全重启（immediate=true 跳过倒计时）。 */
@@ -168,7 +184,6 @@ public final class RollbackRestartController {
             boolean cancelled = WorldStartupGate.cancelQueuedRestore(world, recovery);
             if (cancelled && active != null) {
                 active = null;
-                clearBars();
                 if (eventHost != null && eventHost.observations().listening()) {
                     eventHost.observations().publish(new BackupEvent.Operation(
                         BackupEvent.Kind.ROLLBACK_RESTART_CANCELLED, actor, Optional.empty(), Optional.empty()));
@@ -291,15 +306,24 @@ public final class RollbackRestartController {
         try {
             if (plan.mode == EffectiveMode.SINGLEPLAYER) {
                 var worldName = world.getFileName().toString();
-                if (!ClientWorldReopener.reopenWorld(server, worldName)) {
-                    plan.executing = false;
-                    return false;
-                }
+                var launch = ClientWorldReopener.reopenWorld(server, worldName);
+                if (!launch.getNow(true)) return false;
+                plan.reopen = launch.thenApplyAsync(reopened -> {
+                    if (!reopened) {
+                        synchronized (WorldStartupGate.class) {
+                            if (active == plan) {
+                                active = null;
+                                triggerFailureBar();
+                            }
+                        }
+                    }
+                    return reopened;
+                });
                 return true;
             }
 
             if (plan.mode == EffectiveMode.SCRIPT) {
-                registerDetachedLauncher(buildScriptLaunchCommand(plan.scriptPath));
+                registerDetachedLauncher(new DetachedLaunch(buildScriptLaunchCommand(plan.scriptPath), null));
             } else if (plan.mode == EffectiveMode.RELAUNCH) {
                 registerDetachedLauncher(buildRelaunchCommand(plan.relaunchCommand));
             } else if (plan.mode == EffectiveMode.EXTERNAL) {
@@ -318,7 +342,7 @@ public final class RollbackRestartController {
                 server.halt(false);
             });
             return true;
-        } catch (RuntimeException failure) {
+        } catch (IOException | RuntimeException failure) {
             LOG.log(System.Logger.Level.WARNING, "Rollback restart execution failed", failure);
             plan.executing = false;
             return false;
@@ -431,7 +455,8 @@ public final class RollbackRestartController {
         if (scriptSetting == null || scriptSetting.isBlank()) return Optional.empty();
         try {
             Path path = Path.of(scriptSetting).toAbsolutePath().normalize();
-            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(path)) {
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(path)
+                || (!isWindows() && !Files.isExecutable(path))) {
                 return Optional.empty();
             }
             return Optional.of(path);
@@ -527,10 +552,12 @@ public final class RollbackRestartController {
         return result;
     }
 
-    private static void registerDetachedLauncher(List<String> helperCommand) {
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+    private record DetachedLaunch(List<String> command, Path argFile) {}
+
+    private static void registerDetachedLauncher(DetachedLaunch launch) {
+        var hook = new Thread(() -> {
             try {
-                new ProcessBuilder(helperCommand)
+                new ProcessBuilder(launch.command())
                     .directory(Path.of("").toAbsolutePath().toFile())
                     .redirectInput(ProcessBuilder.Redirect.INHERIT)
                     .redirectOutput(ProcessBuilder.Redirect.INHERIT)
@@ -538,8 +565,15 @@ public final class RollbackRestartController {
                     .start();
             } catch (IOException failure) {
                 LOG.log(System.Logger.Level.ERROR, "Failed to launch restart process during shutdown", failure);
+                deleteRelaunchArguments(launch.argFile());
             }
-        }, "BaruSikoZako rollback restart launcher"));
+        }, "BaruSikoZako rollback restart launcher");
+        try {
+            Runtime.getRuntime().addShutdownHook(hook);
+        } catch (RuntimeException failure) {
+            deleteRelaunchArguments(launch.argFile());
+            throw failure;
+        }
     }
 
     private static List<String> buildScriptLaunchCommand(Path script) {
@@ -555,26 +589,34 @@ public final class RollbackRestartController {
             "barusikozako-restart", Long.toString(pid), script.toString());
     }
 
-    private static List<String> buildRelaunchCommand(List<String> jvmCommand) {
+    private static DetachedLaunch buildRelaunchCommand(List<String> jvmCommand) throws IOException {
         long pid = ProcessHandle.current().pid();
         if (isWindows()) {
-            // 使用 Java @argfile 避免 Windows 命令行长度限制与复杂转义问题
-            Path argFile = Path.of(".barusikozako-relaunch.args").toAbsolutePath().normalize();
-            var lines = new ArrayList<String>();
-            for (int i = 1; i < jvmCommand.size(); i++) {
-                lines.add(quoteArgFileToken(jvmCommand.get(i)));
-            }
+            Path argFile = Files.createTempFile(RELAUNCH_ARG_PREFIX, ".args");
             try {
+                var lines = new ArrayList<String>();
+                lines.add(quoteArgFileToken("-D" + RELAUNCH_ARG_PROPERTY + "=" + argFile));
+                for (int i = 1; i < jvmCommand.size(); i++) {
+                    var token = jvmCommand.get(i);
+                    if (!token.startsWith("-D" + RELAUNCH_ARG_PROPERTY + "=")) lines.add(quoteArgFileToken(token));
+                }
                 Files.writeString(argFile, String.join("\n", lines) + "\n", java.nio.charset.StandardCharsets.UTF_8);
-            } catch (IOException failure) {
-                throw new IllegalStateException("Could not write relaunch argument file", failure);
+                String exe = jvmCommand.get(0).replace("'", "''");
+                String cwd = Path.of("").toAbsolutePath().toString().replace("'", "''");
+                String ps = "$argFile = '" + argFile.toString().replace("'", "''") + "'; "
+                    + "try { "
+                    + "while (Get-Process -Id " + pid + " -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }; "
+                    + "$java = Start-Process -FilePath '" + exe + "' -ArgumentList ('\"@' + $argFile + '\"')"
+                    + " -WorkingDirectory '" + cwd + "' -PassThru -ErrorAction Stop; "
+                    + "while ((Test-Path -LiteralPath $argFile) -and !$java.HasExited) { Start-Sleep -Milliseconds 500 }; "
+                    + "} finally { Remove-Item -LiteralPath $argFile -ErrorAction SilentlyContinue }";
+                var encoded = java.util.Base64.getEncoder().encodeToString(
+                    ps.getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
+                return new DetachedLaunch(List.of("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded), argFile);
+            } catch (IOException | RuntimeException failure) {
+                deleteRelaunchArguments(argFile);
+                throw failure;
             }
-            String exe = jvmCommand.get(0).replace("'", "''");
-            String argRef = ("@" + argFile).replace("'", "''");
-            String ps = "while (Get-Process -Id " + pid + " -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }; "
-                + "Start-Process -FilePath '" + exe + "' -ArgumentList '" + argRef + "' -WorkingDirectory '"
-                + Path.of("").toAbsolutePath().toString().replace("'", "''") + "'";
-            return List.of("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps);
         }
         var cmd = new ArrayList<String>();
         cmd.add("/bin/sh");
@@ -583,7 +625,32 @@ public final class RollbackRestartController {
         cmd.add("barusikozako-relaunch");
         cmd.add(Long.toString(pid));
         cmd.addAll(jvmCommand);
-        return List.copyOf(cmd);
+        return new DetachedLaunch(List.copyOf(cmd), null);
+    }
+
+    static void cleanupConsumedRelaunchArguments() {
+        var setting = System.clearProperty(RELAUNCH_ARG_PROPERTY);
+        if (setting == null || !isWindows()) return;
+        try {
+            var path = Path.of(setting).toAbsolutePath().normalize();
+            var temp = Path.of(System.getProperty("java.io.tmpdir")).toAbsolutePath().normalize();
+            if (temp.equals(path.getParent())
+                && path.getFileName().toString().matches(RELAUNCH_ARG_PREFIX + "[0-9]+\\.args")
+                && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                deleteRelaunchArguments(path);
+            }
+        } catch (RuntimeException failure) {
+            LOG.log(System.Logger.Level.WARNING, "Could not validate consumed rollback relaunch arguments", failure);
+        }
+    }
+
+    private static void deleteRelaunchArguments(Path path) {
+        if (path == null) return;
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException | RuntimeException failure) {
+            LOG.log(System.Logger.Level.WARNING, "Could not remove temporary rollback relaunch arguments", failure);
+        }
     }
 
     private static String quoteArgFileToken(String token) {
@@ -601,7 +668,7 @@ public final class RollbackRestartController {
     }
 
     private static boolean isWindows() {
-        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
     }
 
     private static BossEvent.BossBarColor mapBossBarColor(String color) {

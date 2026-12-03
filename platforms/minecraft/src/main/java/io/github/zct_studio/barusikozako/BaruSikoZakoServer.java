@@ -69,6 +69,8 @@ public final class BaruSikoZakoServer {
         enum State { ACTIVATED, REJECTED, FAILED, DUPLICATE }
     }
     private static final class WorldWorkers {
+        volatile boolean startupFinished;
+        boolean unavailableNoticeSent;
         final WorldStartupGate.RestoreNotice restoreNotice;
         final java.util.concurrent.atomic.AtomicBoolean cleanCommandPending = new java.util.concurrent.atomic.AtomicBoolean();
         final Map<CommandActor, CleanPlan> cleanPlans = new java.util.HashMap<>();
@@ -122,6 +124,7 @@ public final class BaruSikoZakoServer {
     private record RollbackNowPlan(UUID token, BackupService.SnapshotInfo snapshot, Instant expiresAt) {}
 
     private volatile WorldWorkers workers;
+    private static volatile BaruSikoZakoServer activeInstance;
     private volatile BackupService operator;
     private volatile BackupProgressDisplay progressDisplay;
     private volatile RollbackRestartController restartController;
@@ -824,6 +827,26 @@ public final class BaruSikoZakoServer {
         return builder.buildFuture();
     }
 
+    boolean isCapturing() {
+        var current = capture;
+        return current != null && current.isCapturing();
+    }
+
+    static BaruSikoZakoServer activeInstance() { return activeInstance; }
+    MinecraftServer currentServer() { return server; }
+    BackupApiHost.Binding operatorBinding() { return commandBinding; }
+    BackupApiHost apiHost() { return host; }
+    RollbackRestartController restartControl() { return restartController; }
+    FabricOperations currentOperations() {
+        var session = workers;
+        return session == null ? null : session.operations;
+    }
+    java.util.concurrent.Executor backgroundExecutor() {
+        var session = workers;
+        return session == null ? null : session.integrations;
+    }
+    List<TimedTask> currentVisibleTasks() { return visibleTasks(); }
+
     private List<TimedTask> visibleTasks() {
         var binding = commandBinding;
         return binding == null ? List.of() : binding.tasks().stream()
@@ -955,7 +978,9 @@ public final class BaruSikoZakoServer {
 
     public synchronized void onServerStarted(MinecraftServer server) {
         if (workers != null) return;
+        if (server.isDedicatedServer()) RollbackRestartController.cleanupConsumedRelaunchArguments();
         this.server = server;
+        activeInstance = this;
         loadStartupInfo(server);
         var next = new WorldWorkers(WorldStartupGate.takeRestoreNotice(server.getWorldPath(LevelResource.ROOT)), server);
         workers = next;
@@ -1074,6 +1099,16 @@ public final class BaruSikoZakoServer {
                     markStartupPrompted();
                     LOG.log(System.Logger.Level.INFO, startupNotice(null));
                 }
+                break;
+            }
+        }
+        if (session != null && session.startupFinished && operator == null
+            && !server.isDedicatedServer() && !session.unavailableNoticeSent) {
+            for (var player : server.getPlayerList().getPlayers()) {
+                if (PlayerLanguage.get(player) == null) continue;
+                var source = player.createCommandSourceStack();
+                Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "gui.backup.unavailable"));
+                session.unavailableNoticeSent = true;
                 break;
             }
         }
@@ -1298,6 +1333,8 @@ public final class BaruSikoZakoServer {
             integrationNotes = activateIntegrations(running, api, session);
         } catch (IOException | RuntimeException failure) {
             LOG.log(System.Logger.Level.ERROR, "BaruSikoZako unavailable: failed to load server configuration", failure);
+        } finally {
+            session.startupFinished = true;
         }
     }
 
@@ -1406,6 +1443,7 @@ public final class BaruSikoZakoServer {
             progressDisplay = null;
             restart = restartController;
             restartController = null;
+            if (activeInstance == this) activeInstance = null;
         }
         if (restart != null) restart.close();
         if (display != null) display.close();
