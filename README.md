@@ -19,9 +19,9 @@ BaruSikoZako（杂鱼备份）是一个使用起来简单、具有丰富扩展�
 - **多种备份模式：** 内置 Zstd 后端支持全量、增量、差异、固定分块与 FastCDC 可变分块去重及传统与去重组合备份，并提供数量/时间保留策略与垃圾回收。
 - **自动备份：** 支持手动触发与定时备份。
 - **完整校验：** 在恢复前检查快照及归档的完整性。
-- **存档回滚：** 在世界加载前执行恢复，并在恢复后通知玩家。
+- **存档回滚：** 在世界加载前执行恢复，并在恢复后通知玩家；支持可配置的回滚后自动重启（单人游戏默认倒计时自动重进存档，独立服务端可选 `script`/`relaunch`/`external`/`halt`）。
 - **文件排除：** 支持 `world.gitignore`、`local.gitignore`，以及可选的 `.gitignore` 和 `.pteroignore` 规则。
-- **多种操作入口：** 支持游戏内指令、桌面 GUI、WebUI 与 CLI。
+- **多种操作入口：** 支持单人游戏原生备份界面（及快捷键）、游戏内指令、桌面 GUI 与 CLI 等。
 - **独立运行：** 无需启动 Minecraft 即可管理已停止的存档。
 - **异地部署：** 支持在其他机器上管理可访问的存档及备份仓库。
 - **可扩展架构：** 支持第三方存储后端、集成 API 与生命周期钩子。
@@ -60,7 +60,7 @@ BaruSikoZako（杂鱼备份）是一个使用起来简单、具有丰富扩展�
 
 ## 下载与安装
 
-- [GitHub Releases](https://github.com/ZCT-Studio/BaruSikoZako/releases)
+- [CurseForge](https://www.curseforge.com/minecraft/mc-mods/barusikozako/files/all)
 - [GitHub 构建产物](https://github.com/ZCT-Studio/BaruSikoZako/actions/workflows/release.yml)
 
 选择与你的 Minecraft 版本及加载器匹配的发行文件，将 JAR 放入服务器或客户端实例的 `mods` 目录。
@@ -74,8 +74,8 @@ BaruSikoZako（杂鱼备份）是一个使用起来简单、具有丰富扩展�
 1. 运行 `/barusikozako backup` 创建备份。
 2. 运行 `/barusikozako list` 查看快照。
 3. 运行 `/barusikozako verify <UTC 时间>` 校验快照。
-4. 运行 `/barusikozako rollback <UTC 时间>` 请求回滚。
-5. 重启独立服务器，或退出并重新进入单人存档，以完成恢复。
+4. 运行 `/barusikozako rollback <UTC 时间>` 请求回滚（需要跳过倒计时立即重启时可执行 `/barusikozako rollback <选择> now` 并二次确认）。
+5. 单人游戏默认在倒计时结束后自动退出并重新进入存档；独立服务端可手动重启，或在 `server.yml` 中配置自动重启策略。
 
 服务端命令可由管理员或服务器控制台执行。在控制台输入命令时省略开头的 `/`。
 
@@ -89,6 +89,7 @@ BaruSikoZako（杂鱼备份）是一个使用起来简单、具有丰富扩展�
 | `/barusikozako detail <选择>` | 查看快照详情 |
 | `/barusikozako verify <选择>` | 校验快照 |
 | `/barusikozako rollback <选择>` | 回滚存档 |
+| `/barusikozako rollback <选择> now` | 请求回滚并跳过倒计时立即重启（需二次确认） |
 | `/barusikozako delete <选择>` | 删除快照 |
 | `/barusikozako task` | 查看近期任务 |
 | `/barusikozako cancel <时间>` | 取消任务 |
@@ -103,6 +104,10 @@ BaruSikoZako（杂鱼备份）是一个使用起来简单、具有丰富扩展�
 
 ## 运行方式
 
+### 单人游戏备份界面
+
+通过存档列表条目右侧的档案盒图标离线打开，或在游戏中通过暂停菜单及自定义快捷键（默认分号 `;`）打开原生备份管理界面，支持创建、浏览、校验、删除和恢复备份，以及取消待执行回滚。
+
 ### 游戏内指令
 
 在 Minecraft 运行期间，通过 `/barusikozako` 管理备份、快照、任务与配置。
@@ -116,12 +121,6 @@ java -jar mod.jar
 ```
 
 通过独立桌面工作站管理已停止的存档，无需启动 Minecraft。
-
-### WebUI
-
-通过浏览器管理备份、快照及相关任务，无需进入游戏。
-
-网络访问范围取决于实际运行模式与部署配置。
 
 ### CLI
 
@@ -178,7 +177,7 @@ java -jar mod.jar -w world status
 BaruSikoZako 提供可替换的存储后端与公开集成接口。
 
 - **后端 SPI：** 实现并注册自定义存储后端。
-- **集成 API：** 查询快照、发起备份、校验、取消任务及订阅任务结果。
+- **集成 API：** 查询快照与待执行回滚、发起备份、校验、触发回滚重启、取消任务及订阅任务结果。
 - **生命周期钩子：** 在备份、校验、删除与回滚等操作的前后执行自定义逻辑。
 - **观察事件：** 通过 `BackupService.subscribeEvents` 订阅杂鱼备份命令、操作及第三方 API 调用。命令包含执行者和输入，配置写入值会隐藏。启用集成授权后，仅维护名单中的集成可订阅。回调异步执行，关闭句柄可取消订阅。监听器管理及回调内直接调用 API 不产生新的 API 调用事件。队列满时观察事件可能跳过，任务结果仍通过任务原有渠道交付。
 - **跨加载器集成：** 支持通过 Java ServiceLoader 注册集成与生命周期钩子，同时保留加载器原生集成方式。
@@ -187,9 +186,9 @@ BaruSikoZako 提供可替换的存储后端与公开集成接口。
 
 集成授权通过 `api.yml` 配置，默认关闭。
 
-关闭授权检查时，所有被发现的第三方集成均获得完整权限。启用授权检查后，可以限制允许接入的集成，并单独授予恢复与删除权限。若 `api.yml` 无法读取或校验失败，框架会默认拒绝全部外部集成接入。
+关闭授权检查时，所有被发现的第三方集成均获得完整权限。启用授权检查后，可以限制允许接入的集成，并单独授予恢复与删除权限。若 `api.yml` 无法读取或校验失败，框架会默认拒绝全部外部集成接入。通过 `BackupService.updateConfiguration` 修改回滚重启策略及重启脚本路径配置项始终被禁止。
 
-请仅安装可信来源的模组及扩展，并谨慎配置 WebUI 的网络访问权限。
+请仅安装可信来源的模组及扩展，并谨慎配置网络访问权限。
 
 本项目的授权机制不是用于隔离不可信 Java 代码的安全沙箱。
 
@@ -198,7 +197,6 @@ BaruSikoZako 提供可替换的存储后端与公开集成接口。
 - 读取、写入、校验及恢复存档、配置与备份文件。
 - 使用 `zstd-jni` 原生库进行压缩与解压。
 - 提供独立桌面 GUI、CLI 及图形化安装功能。
-- WebUI 涉及 HTTP 网络通信。
 - 第三方集成可通过公开 API 调用备份框架。
 
 ## 开源许可证
@@ -225,9 +223,9 @@ Unlike traditional backup mods that directly copy and compress world files, Baru
 - **Multiple backup modes:** Full, incremental, differential, fixed-chunk and FastCDC deduplicated, and combined modes, with count/age retention policies and garbage collection in the bundled Zstd backend.
 - **Scheduled backups:** Create backups manually or automatically.
 - **Full verification:** Check snapshot and archive integrity before restoration.
-- **World rollback:** Restore worlds before loading and notify players after restoration.
+- **World rollback:** Restore worlds before loading and notify players after restoration, with configurable post-rollback auto-restart (singleplayer auto-reopen enabled by default; dedicated servers support `script`, `relaunch`, `external` and `halt`).
 - **File exclusions:** Support for `world.gitignore`, `local.gitignore`, and optional `.gitignore` and `.pteroignore` rules.
-- **Multiple interfaces:** In-game commands, desktop GUI, Web UI and CLI.
+- **Multiple interfaces:** Singleplayer native backup screen (with rebindable shortcut), in-game commands, desktop GUI and CLI, etc...
 - **Standalone operation:** Manage stopped worlds without launching Minecraft.
 - **Remote deployment:** Manage accessible worlds and backup repositories on another machine.
 - **Extensible architecture:** Third-party storage backends, integration APIs and lifecycle hooks.
@@ -266,7 +264,7 @@ Supports dedicated servers and singleplayer. No client-side installation is requ
 
 ## Download and installation
 
-- [GitHub Releases](https://github.com/ZCT-Studio/BaruSikoZako/releases)
+- [CurseForge](https://www.curseforge.com/minecraft/mc-mods/barusikozako/files/all)
 - [GitHub build artifacts](https://github.com/ZCT-Studio/BaruSikoZako/actions/workflows/release.yml)
 
 Download the release matching your Minecraft version and loader, then place the JAR in the server's or client instance's `mods` directory.
@@ -280,8 +278,8 @@ The standard distribution includes the Zstd backend. Install the matching `barus
 1. Run `/barusikozako backup` to create a backup.
 2. Run `/barusikozako list` to list snapshots.
 3. Run `/barusikozako verify <UTC timestamp>` to verify a snapshot.
-4. Run `/barusikozako rollback <UTC timestamp>` to request a rollback.
-5. Restart the dedicated server, or leave and reopen the singleplayer world to complete restoration.
+4. Run `/barusikozako rollback <UTC timestamp>` to request a rollback (or `/barusikozako rollback <selector> now` with two-step confirmation to skip the countdown).
+5. Singleplayer automatically exits and reopens the world after the countdown by default; dedicated servers can be restarted manually or configured for automatic restart in `server.yml`.
 
 Run server commands as an administrator or from the server console. Omit the leading `/` when using the console.
 
@@ -295,6 +293,7 @@ Run server commands as an administrator or from the server console. Omit the lea
 | `/barusikozako detail <selector>` | Show snapshot details |
 | `/barusikozako verify <selector>` | Verify a snapshot |
 | `/barusikozako rollback <selector>` | Roll back a world |
+| `/barusikozako rollback <selector> now` | Request a rollback and skip the restart countdown (two-step confirmation) |
 | `/barusikozako delete <selector>` | Delete a snapshot |
 | `/barusikozako task` | List recent tasks |
 | `/barusikozako cancel <time>` | Cancel a task |
@@ -309,6 +308,10 @@ Select tasks using a timestamp or `fromid <task-id>`.
 
 ## Ways to run
 
+### Singleplayer backup screen
+
+Open the native backup manager offline from the archive-box icon on a world entry, or in-game from the pause menu or with the rebindable shortcut (default `;`), to create, browse, verify, delete and restore backups, or cancel queued rollbacks.
+
 ### In-game commands
 
 Manage backups, snapshots, tasks and configuration through `/barusikozako` while Minecraft is running.
@@ -322,12 +325,6 @@ java -jar mod.jar
 ```
 
 Manage stopped worlds through a standalone desktop workstation without launching Minecraft.
-
-### Web UI
-
-Manage backups, snapshots and related tasks through a web browser without joining the game.
-
-Network exposure depends on the runtime mode and deployment configuration.
 
 ### CLI
 
@@ -384,7 +381,7 @@ In standalone mode, the game root is automatically derived from the world locati
 BaruSikoZako provides pluggable storage backends and public integration interfaces.
 
 - **Backend SPI:** Implement and register custom storage backends.
-- **Integration API:** Query snapshots, start backups, verify snapshots, cancel tasks and subscribe to task results.
+- **Integration API:** Query snapshots and pending rollbacks, start backups, verify snapshots, request rollback restarts, cancel tasks and subscribe to task results.
 - **Lifecycle hooks:** Execute custom logic before and after backup, verification, deletion and rollback operations.
 - **Observation events:** Subscribe to backup commands, operations and third-party API calls via `BackupService.subscribeEvents` (configuration values are redacted; when authorisation is enabled, global observation requires maintenance rights).
 - **Cross-loader integration:** Register integrations and lifecycle hooks through Java ServiceLoader, alongside loader-specific integration mechanisms.
@@ -393,9 +390,9 @@ BaruSikoZako provides pluggable storage backends and public integration interfac
 
 Integration authorisation is configured through `api.yml` and is disabled by default.
 
-When authorisation checks are disabled, all discovered third-party integrations receive full rights. Enabling authorisation allows administrators to restrict integrations and separately grant restoration and deletion permissions. If `api.yml` cannot be read or fails validation, all external integrations are denied by default.
+When authorisation checks are disabled, all discovered third-party integrations receive full rights. Enabling authorisation allows administrators to restrict integrations and separately grant restoration and deletion permissions. If `api.yml` cannot be read or fails validation, all external integrations are denied by default. Modifying rollback restart strategy and script path configuration keys via `BackupService.updateConfiguration` is always blocked.
 
-Only install trusted mods and extensions, and configure Web UI network access carefully.
+Only install trusted mods and extensions, and configure network access carefully.
 
 Integration authorisation is not a security sandbox for untrusted Java code.
 
@@ -404,7 +401,6 @@ Integration authorisation is not a security sandbox for untrusted Java code.
 - Reads, writes, verifies and restores world files, configuration and backup repositories.
 - Uses the `zstd-jni` native library for compression and decompression.
 - Provides standalone desktop GUI, CLI and graphical installation functionality.
-- Uses HTTP networking for the Web UI.
 - Exposes backup framework functionality to third-party integrations through public APIs.
 
 ## License
