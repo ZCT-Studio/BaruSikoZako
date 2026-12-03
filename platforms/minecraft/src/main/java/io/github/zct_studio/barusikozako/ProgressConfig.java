@@ -21,7 +21,7 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
  * 每种操作（备份、校验）拥有独立的显示通道与阶段配色，便于以后继续扩展。
  */
 record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Size size,
-                      Operation backup, Operation verify) {
+                      Operation backup, Operation verify, Rollback rollback) {
     static final String DEFAULT_BOSSBAR = "{action} {percent} · {progress} {speed} · {elapsed_raw} ~{remaining_raw}";
     static final String DEFAULT_SUCCESS =
         "{result} · {original} → {archive} {saved} · {entries} · {verified} · {elapsed}";
@@ -103,6 +103,23 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
     record Operation(Mode initiated, Mode nonInitiated, BossBar bossbar,
                      Info info, Completion completion, Colors colors, Templates templates) {}
 
+    /** 左开右闭百分比颜色区间：(minExclusive, maxInclusive]，如 0-33 表示 (0, 33] */
+    record ColorRange(int minExclusive, int maxInclusive, String color) {
+        boolean matches(double percent) {
+            return percent > minExclusive && percent <= maxInclusive;
+        }
+    }
+
+    /** 回滚倒计时 BossBar 配置 */
+    record Rollback(BossBar bossbar, java.util.List<ColorRange> colors) {
+        String colorForPercent(double percent) {
+            for (var range : colors) {
+                if (range.matches(percent)) return range.color();
+            }
+            return colors.isEmpty() ? "red" : colors.get(0).color();
+        }
+    }
+
     record Size(boolean binary, int precision) {
         String format(long bytes) {
             return ConfigUnits.formatBytes(bytes,
@@ -168,7 +185,61 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
                 !"decimal".equals(choice(size.get("unit"), Set.of("binary", "decimal"), "binary")),
                 clamp(intValue(size.get("precision"), 2), 0, 3)),
             operation(root, template, "backup", "green", Channel.BOSS_BAR, Audience.OPERATORS),
-            operation(root, template, "verify", "purple", Channel.NONE, schema == 3 ? Audience.ALL : Audience.OPERATORS));
+            operation(root, template, "verify", "purple", Channel.NONE, schema == 3 ? Audience.ALL : Audience.OPERATORS),
+            rollback(root));
+    }
+
+    private static Rollback rollback(Map<?, ?> root) {
+        var section = section(root, "rollback");
+        var bossbar = section(section, "bossbar");
+        var colors = section(section, "colors");
+        var textColorObj = bossbar.containsKey("textColor") ? bossbar.get("textColor") : section.get("textColor");
+        var bar = new BossBar(
+            choice(bossbar.get("style"), BOSS_BAR_STYLES, "progress"),
+            namedOrHexColor(textColorObj, "#FFFFFF"));
+        var ranges = new java.util.ArrayList<ColorRange>();
+        for (var entry : colors.entrySet()) {
+            if (entry.getKey() == null) continue;
+            var key = entry.getKey().toString().trim();
+            int dash = key.indexOf('-');
+            if (dash <= 0 || dash >= key.length() - 1) continue;
+            try {
+                int min = Integer.parseInt(key.substring(0, dash).trim());
+                int max = Integer.parseInt(key.substring(dash + 1).trim());
+                if (min < 0 || max > 100 || min >= max) continue;
+                ranges.add(new ColorRange(min, max, displayColor(entry.getValue(), "red")));
+            } catch (NumberFormatException ignored) {
+                // 跳过非法区间键
+            }
+        }
+        if (ranges.isEmpty()) {
+            ranges.add(new ColorRange(0, 33, "red"));
+            ranges.add(new ColorRange(33, 67, "yellow"));
+            ranges.add(new ColorRange(67, 100, "green"));
+        } else {
+            ranges.sort(java.util.Comparator.comparingInt(ColorRange::minExclusive)
+                .thenComparingInt(ColorRange::maxInclusive));
+        }
+        return new Rollback(bar, java.util.List.copyOf(ranges));
+    }
+
+    private static String namedOrHexColor(Object value, String fallback) {
+        if (value == null) return fallback;
+        var text = value.toString().trim();
+        if (text.matches("#[0-9a-fA-F]{6}")) return text.toUpperCase(Locale.ROOT);
+        return switch (text.toLowerCase(Locale.ROOT)) {
+            case "white" -> "#FFFFFF";
+            case "red" -> "#FF5555";
+            case "yellow" -> "#FFFF55";
+            case "green" -> "#55FF55";
+            case "blue" -> "#5555FF";
+            case "pink" -> "#FF55FF";
+            case "purple" -> "#AA00AA";
+            case "gray", "grey" -> "#AAAAAA";
+            case "gold" -> "#FFAA00";
+            case "aqua" -> "#55FFFF";
+            default -> fallback;
+        };
     }
 
     private static Map<Object, Object> legacyKeys(Map<?, ?> source) throws IOException {
@@ -469,5 +540,18 @@ record ProgressConfig(int schema, boolean enabled, long updateIntervalMillis, Si
             success: green
             failure: red
             uncertain: yellow
+
+        # 回滚自动重启倒计时 / Rollback auto-restart countdown
+        rollback:
+          bossbar:
+            # progress / notched_6 / notched_10 / notched_12 / notched_20
+            style: progress
+            textColor: white
+          # 按剩余百分比左开右闭区间 (a, b] 配色（0 不包括）
+          # Color ranges by remaining percentage (a, b], exclusive of lower bound
+          colors:
+            "0-33": red
+            "33-67": yellow
+            "67-100": green
         """;
 }

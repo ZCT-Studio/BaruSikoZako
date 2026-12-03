@@ -111,4 +111,10 @@ public final class BoundAccess {
         var grant = policy.get();
         return grant != null && grant.repositories().values().stream().anyMatch(rights -> rights.contains(Right.OBSERVE_GLOBAL));
     }
+
+    /** 至少一个仓库具备恢复权限；用于校验安全重启等回滚生命周期操作 */
+    boolean mayRestoreAny() {
+        var grant = policy.get();
+        return grant != null && grant.repositories().values().stream().anyMatch(rights -> rights.contains(Right.RESTORE));
+    }
 }

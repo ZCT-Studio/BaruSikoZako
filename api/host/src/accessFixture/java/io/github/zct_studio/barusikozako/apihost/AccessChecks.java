@@ -69,6 +69,7 @@ public final class AccessChecks {
         readSurface();
         messagingSurface();
         metadataSurface();
+        rollbackRestartSurface();
         System.out.println("Public API access checks passed.");
         RuntimeChecks.exercise();
         DeliveryChecks.exercise();
@@ -349,6 +350,66 @@ public final class AccessChecks {
             var removed = (BackupService.Submission.Accepted) service.submit(delete);
             removed.completion().toCompletableFuture().get(5, TimeUnit.SECONDS);
             require(captured.get(2) == delete, "non-backup request was rewritten");
+        }
+    }
+
+    /** 待执行回滚查询与安全重启 API 的权限、立即模式与重复提交防护 */
+    private static void rollbackRestartSurface() throws Exception {
+        var snap = new SnapshotRef("local", "snap-rollback-1");
+        var pending = new java.util.concurrent.atomic.AtomicReference<>(
+            Optional.of(new BackupService.PendingRollback(Optional.of(snap), "world", false)));
+        var restartRequested = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var lastImmediate = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var operations = new BackupApiHost.Operations() {
+            @Override public BackupService.Availability availability(BackupRequest.Kind kind) {
+                return BackupService.Availability.AVAILABLE;
+            }
+            @Override public Optional<BackupService.Rejection> evaluate(BackupRequest request) {
+                return Optional.empty();
+            }
+            @Override public List<BackupService.RepositoryInfo> repositories() {
+                return List.of(new BackupService.RepositoryInfo("local", "fixture"));
+            }
+            @Override public BackupService.Page<BackupService.SnapshotInfo> snapshots(
+                    String repository, BackupService.PageRequest page) {
+                return new BackupService.Page<>(List.of(), Optional.empty());
+            }
+            @Override public Optional<BackupService.PendingRollback> pendingRollback() {
+                return pending.get();
+            }
+            @Override public BackupService.RestartResult requestRollbackRestart(String actor,
+                    Optional<BackupService.BackupOperator> operator, boolean immediate) {
+                if (pending.get().isEmpty()) return BackupService.RestartResult.NO_PENDING_ROLLBACK;
+                if (!restartRequested.compareAndSet(false, true)) return BackupService.RestartResult.ALREADY_REQUESTED;
+                lastImmediate.set(immediate);
+                return BackupService.RestartResult.REQUESTED;
+            }
+            @Override public TaskResult run(BackupRequest request, BackupApiHost.TaskControl control) {
+                return new TaskResult.Failed(TaskResult.Failure.INTERNAL);
+            }
+        };
+        try (var host = new BackupApiHost(operations);
+             var viewer = host.bind("viewer", grant(Map.of("local", Set.of(Right.VIEW))));
+             var restorer = host.bind("restorer", grant(Map.of("local", Set.of(Right.VIEW, Right.RESTORE))))) {
+            var seen = viewer.service().pendingRollback().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            require(seen.isPresent() && seen.orElseThrow().snapshot().equals(Optional.of(snap)),
+                "pendingRollback did not return queued rollback");
+            var denied = viewer.service().requestRollbackRestart().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            require(denied == BackupService.RestartResult.NOT_AUTHORIZED,
+                "viewer without RESTORE right was allowed to request restart");
+
+            var accepted = restorer.service().requestRollbackRestart(true).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            require(accepted == BackupService.RestartResult.REQUESTED && lastImmediate.get(),
+                "authorized immediate rollback restart was not accepted");
+            var duplicate = restorer.service().requestRollbackRestart(false).toCompletableFuture().get(5, TimeUnit.SECONDS);
+            require(duplicate == BackupService.RestartResult.ALREADY_REQUESTED,
+                "duplicate rollback restart was not rejected");
+
+            restartRequested.set(false);
+            pending.set(Optional.empty());
+            var empty = restorer.service().requestRollbackRestart().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            require(empty == BackupService.RestartResult.NO_PENDING_ROLLBACK,
+                "restart without pending rollback was not rejected");
         }
     }
 

@@ -17,7 +17,46 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
                     long backupIntervalSeconds, boolean captureEnabled, long preparationMillis, int mainThreadBudgetMillis,
                     int fileRetries, int fileRetryDelayMillis, int captureRetries, Consistency consistency,
                     boolean fileCloneAuto, long backupReadBytesPerSecond, String backendKeyword,
-                    boolean parseGitignore, boolean parsePteroignore, boolean keepAfterRecovery, boolean keepAfterRollback) {
+                    boolean parseGitignore, boolean parsePteroignore, boolean keepAfterRecovery, boolean keepAfterRollback,
+                    RollbackRestart rollbackRestart) {
+    /** 服务端回滚重启策略 */
+    enum RestartMode {
+        DISABLED, SCRIPT, RELAUNCH, EXTERNAL, HALT;
+
+        static RestartMode parse(String value, boolean allowRelaunch, String key) {
+            if (value == null) throw new IllegalArgumentException("missing " + key);
+            return switch (value.trim().toLowerCase(java.util.Locale.ROOT)) {
+                case "disabled" -> DISABLED;
+                case "script" -> SCRIPT;
+                case "relaunch" -> {
+                    if (!allowRelaunch) throw new IllegalArgumentException(key + " cannot fall back to relaunch");
+                    yield RELAUNCH;
+                }
+                case "external" -> EXTERNAL;
+                case "halt" -> HALT;
+                default -> throw new IllegalArgumentException("invalid " + key + ": " + value);
+            };
+        }
+    }
+
+    record RollbackRestart(
+            boolean singleplayerAutoRestart,
+            long singleplayerDelaySeconds,
+            boolean singleplayerKickOtherPlayers,
+            RestartMode serverRestartMode,
+            String serverRestartScript,
+            RestartMode serverRelaunchFallback,
+            long serverDelaySeconds,
+            boolean serverKickOtherPlayers) {}
+
+    /** 不得通过公共 API 或通用配置更新接口修改的键（脚本路径与重启策略） */
+    static final Set<String> API_PROTECTED_KEYS = Set.of(
+        "rollback.singleplayer.autoRestart",
+        "rollback.server.restartMode",
+        "rollback.server.restartScript",
+        "rollback.server.relaunchFallback"
+    );
+
     private static final String DEFAULTS = """
         # BaruSikoZako 服务端配置
         schema=1
@@ -50,6 +89,16 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
         ignore.pteroignore=false
         recovery.keepAfterRecovery=false
         recovery.keepAfterRollback=true
+        # 单人游戏回滚自动重新进入存档
+        rollback.singleplayer.autoRestart=true
+        rollback.singleplayer.delaySeconds=10s
+        rollback.singleplayer.kickOtherPlayers=false
+        # 独立服务端回滚自动重启策略：disabled / script / relaunch / external / halt
+        rollback.server.restartMode=disabled
+        rollback.server.restartScript=
+        rollback.server.relaunchFallback=disabled
+        rollback.server.delaySeconds=30s
+        rollback.server.kickOtherPlayers=false
         """;
     private static final Set<String> FIELDS = Set.of("schema", "verify.contentBytes", "verify.archiveBytes",
         "verify.entries", "query.manifestBytes", "schedule.intervalSeconds",
@@ -57,7 +106,11 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
         "capture.mainThreadBudgetMillis", "capture.fileRetries", "capture.fileRetryDelayMillis",
         "capture.retries", "capture.consistency",
         "backup.readBytesPerSecond", "backend", "ignore.gitignore", "ignore.pteroignore",
-        "recovery.keepAfterRecovery", "recovery.keepAfterRollback");
+        "recovery.keepAfterRecovery", "recovery.keepAfterRollback",
+        "rollback.singleplayer.autoRestart", "rollback.singleplayer.delaySeconds",
+        "rollback.singleplayer.kickOtherPlayers",
+        "rollback.server.restartMode", "rollback.server.restartScript", "rollback.server.relaunchFallback",
+        "rollback.server.delaySeconds", "rollback.server.kickOtherPlayers");
 
     private static int bounded(Properties settings, String key, int fallback, int min, int max) {
         int value = Integer.parseInt(settings.getProperty(key, Integer.toString(fallback)));
@@ -143,14 +196,40 @@ record ServerConfig(BackupEngine.Limits readLimits, long manifestBudget,
             int retryDelay = boundedMillis(settings, "capture.fileRetryDelayMillis", 50, 1000);
             int captureRetries = bounded(settings, "capture.retries", 1, 0, 5);
             var consistency = Consistency.parse(settings.getProperty("capture.consistency", "strict"));
+            long spDelay = boundedSeconds(settings, "rollback.singleplayer.delaySeconds", 10, 0, 3600);
+            long srvDelay = boundedSeconds(settings, "rollback.server.delaySeconds", 30, 0, 3600);
+            var restartMode = RestartMode.parse(settings.getProperty("rollback.server.restartMode", "disabled"),
+                true, "rollback.server.restartMode");
+            var relaunchFallback = RestartMode.parse(settings.getProperty("rollback.server.relaunchFallback", "disabled"),
+                false, "rollback.server.relaunchFallback");
+            var scriptPath = settings.getProperty("rollback.server.restartScript", "").trim();
+            if (scriptPath.length() > 1024 || scriptPath.indexOf('\n') >= 0 || scriptPath.indexOf('\r') >= 0)
+                throw new IllegalArgumentException("invalid rollback.server.restartScript");
+            var rollbackRestart = new RollbackRestart(
+                flag(settings, "rollback.singleplayer.autoRestart"),
+                spDelay,
+                flag(settings, "rollback.singleplayer.kickOtherPlayers"),
+                restartMode,
+                scriptPath,
+                relaunchFallback,
+                srvDelay,
+                flag(settings, "rollback.server.kickOtherPlayers"));
             return new ServerConfig(read, positiveBytes(settings, "query.manifestBytes"),
                 interval, Boolean.parseBoolean(enabled), preparation, mainThreadBudget, retries, retryDelay,
                 captureRetries, consistency, fileClone.equals("auto"), readRate, backend,
                 Boolean.parseBoolean(gitignore), Boolean.parseBoolean(pteroignore),
-                flag(settings, "recovery.keepAfterRecovery"), flag(settings, "recovery.keepAfterRollback"));
+                flag(settings, "recovery.keepAfterRecovery"), flag(settings, "recovery.keepAfterRollback"),
+                rollbackRestart);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Invalid backup configuration", invalid);
         }
+    }
+
+    private static long boundedSeconds(Properties settings, String key, long fallback, long min, long max) {
+        long value = ConfigUnits.seconds(settings.getProperty(key, Long.toString(fallback)));
+        if (value < min || value > max)
+            throw new IllegalArgumentException(key + " must be between " + min + "s and " + max + "s");
+        return value;
     }
 
     private static boolean flag(Properties settings, String key) {

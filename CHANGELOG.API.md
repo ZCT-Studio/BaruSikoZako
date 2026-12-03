@@ -19,6 +19,16 @@ Sections appear in this order when applicable: **Added / 新增**, **Changed / �
 
 ## [Unreleased / 未发布]
 
+### Added / 新增
+
+- Added `BackupService.pendingRollback()` (`PendingRollback`), `BackupService.requestRollbackRestart()` / `requestRollbackRestart(boolean immediate)` (`RestartResult`), and `BackupEvent.Kind` values `ROLLBACK_RESTART_REQUESTED`, `ROLLBACK_RESTART_CANCELLED`, and `ROLLBACK_RESTART_FAILED`.
+<br> 在 `BackupService` 中新增 `pendingRollback()`（`PendingRollback`）与 `requestRollbackRestart()` / `requestRollbackRestart(boolean immediate)`（`RestartResult`）接口，并在 `BackupEvent.Kind` 中新增 `ROLLBACK_RESTART_REQUESTED`、`ROLLBACK_RESTART_CANCELLED` 与 `ROLLBACK_RESTART_FAILED` 审计事件。
+
+### Security / 安全
+
+- Blocked modifying rollback restart strategy and script path configuration keys through `BackupService.updateConfiguration`.
+<br> 禁止通过 `BackupService.updateConfiguration` 修改回滚重启策略及重启脚本路径配置项。
+
 ## [1.4.0] - 2026-12-02
 
 ### Added / 新增

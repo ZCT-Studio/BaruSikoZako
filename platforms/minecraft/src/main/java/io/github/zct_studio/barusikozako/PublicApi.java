@@ -201,6 +201,18 @@ public final class PublicApi {
                 info.backends()));
         }
 
+        @Override public CompletionStage<Optional<PendingRollback>> pendingRollback() {
+            observe("pendingRollback");
+            return runtime.pendingRollback().thenApply(found -> found.map(item ->
+                new PendingRollback(item.snapshot().map(PublicApi::snapshot), item.targetId(), item.recovery())));
+        }
+
+        @Override public CompletionStage<RestartResult> requestRollbackRestart(boolean immediate) {
+            observe(immediate ? "requestRollbackRestartNow" : "requestRollbackRestart");
+            return runtime.requestRollbackRestart(immediate)
+                .thenApply(result -> RestartResult.valueOf(result.name()));
+        }
+
         @Override public void log(BackupService.LogLevel level, String message) {
             observe("log");
             runtime.log(io.github.zct_studio.barusikozako.runtime.BackupService.LogLevel.valueOf(level.name()), message);

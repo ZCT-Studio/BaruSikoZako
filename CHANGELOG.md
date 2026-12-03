@@ -5,6 +5,11 @@ Please read [CHANGELOG.README.md](CHANGELOG.README.md)!
 
 ## [Unreleased / 未发布]
 
+### Added / 新增
+
+- Added configurable automatic restart after rollback for both singleplayer (auto-reopen world enabled by default with 10s countdown and optional immediate kick/login block) and dedicated servers (`disabled` by default, supporting `script`, `relaunch` with preflight fallback, `external`, and `halt`, 30s default countdown, and optional immediate kick/login block), with percentage-ranged countdown BossBar colors in `progress.yml`, 10s red failure BossBar, and `/barusikozako rollback <selector> now` with two-step `y-<token>` / `n-<token>` confirmation.
+<br> 新增回滚后自动重启配置策略：单人游戏默认开启自动退出并重新进入存档（默认 10 秒倒计时、可选立即踢出其他玩家并阻止重连）；独立服务端默认 `disabled`，支持 `script`、`relaunch`（倒计时前预检并支持回退策略，禁止回退到自身）、`external` 与 `halt`（默认 30 秒倒计时、可选立即踢出并阻止重连）；在 `progress.yml` 新增按剩余百分比区间配色的倒计时 BossBar 与 10 秒红色满条失败提示，并支持 `/barusikozako rollback <选择器> now` 跳过倒计时（需 `y-<确认码>` / `n-<确认码>` 二次确认）。
+
 ### Fixed / 修复
 
 - Isolated the standalone workstation staging directory per world with a cross-process lock so concurrent backups of different worlds under the same game root no longer delete each other's staging files, and concurrent backups of the same world fail clearly.

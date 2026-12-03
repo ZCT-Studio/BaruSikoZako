@@ -35,6 +35,12 @@ final class GameCommandAccess {
             return false;
         }
 
+        return isSingleplayerOwner(server, player);
+    }
+
+    static boolean isSingleplayerOwner(net.minecraft.server.MinecraftServer server,
+                                       net.minecraft.server.level.ServerPlayer player) {
+        if (server == null || player == null || server.isDedicatedServer()) return false;
         return server.isSingleplayerOwner(
                 //? if mc < 1.21.9
 //?~                 player.getGameProfile()

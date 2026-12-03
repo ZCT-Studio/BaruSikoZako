@@ -56,12 +56,13 @@ final class FabricOperations implements BackupApiHost.Operations {
     private final boolean restoreAvailable;
     /** 当前会话的服务器；玩家列表只能在服务端主线程读取 */
     private final Supplier<MinecraftServer> server;
+    private final RollbackRestartController restartController;
     /** 最近一次宽松捕获中接受过时间点差异的快照 ID，供进度显示标记「有疑问」 */
     private volatile String relaxedCapture;
 
     FabricOperations(ServerConfig config, ApiConfig api, Path world, CaptureSource capture,
                      BackendProvider.Settings backend, boolean restoreAvailable,
-                     Supplier<MinecraftServer> server) {
+                     Supplier<MinecraftServer> server, RollbackRestartController restartController) {
         this.config = config;
         this.api = api;
         this.world = world;
@@ -69,6 +70,7 @@ final class FabricOperations implements BackupApiHost.Operations {
         this.backend = backend;
         this.restoreAvailable = restoreAvailable;
         this.server = java.util.Objects.requireNonNull(server);
+        this.restartController = restartController;
         this.repository = ServerRepository.forBackend(config.backendKeyword(), world);
     }
 
@@ -94,8 +96,26 @@ final class FabricOperations implements BackupApiHost.Operations {
 
     @Override
     public void updateConfiguration(String key, String value) throws IOException {
+        if (ServerConfig.API_PROTECTED_KEYS.contains(key)) {
+            throw new SecurityException("Configuration key cannot be modified through the API: " + key);
+        }
         var path = LoaderBridge.configDirectory().resolve("barusikozako").resolve("server.yml");
         YamlSettings.change(path, ServerConfig.defaults(), key, value, ServerConfig::parse, ServerConfig::stripLegacyAuthorization);
+    }
+
+    @Override
+    public Optional<BackupService.PendingRollback> pendingRollback() throws IOException {
+        return WorldStartupGate.readPendingRestore(world).map(pending -> new BackupService.PendingRollback(
+            pending.snapshot().map(id -> new SnapshotRef(REPOSITORY_ID, id.toString())),
+            SOURCE_ID,
+            pending.recovery()));
+    }
+
+    @Override
+    public BackupService.RestartResult requestRollbackRestart(String actor,
+            Optional<BackupService.BackupOperator> operator, boolean immediate) throws IOException {
+        if (restartController == null) return BackupService.RestartResult.UNSUPPORTED;
+        return restartController.request(actor, operator.flatMap(BackupService.BackupOperator::id).orElse(null), immediate);
     }
 
     @Override

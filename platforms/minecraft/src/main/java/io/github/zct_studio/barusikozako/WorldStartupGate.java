@@ -338,6 +338,17 @@ public final class WorldStartupGate implements RestoreWindow {
         return directory;
     }
 
+    record PendingRequest(Optional<UUID> snapshot, String backend, boolean recovery) {}
+
+    static synchronized Optional<PendingRequest> readPendingRestore(Path world) throws IOException {
+        var request = RestoreRequest.readQueued(world);
+        if (request == null) return Optional.empty();
+        return Optional.of(new PendingRequest(
+            Optional.ofNullable(request.snapshot),
+            request.backend,
+            request.recovery != null));
+    }
+
     static boolean hasQueuedRestore(Path world, String backend, UUID snapshot) throws IOException {
         var request = RestoreRequest.readQueued(world);
         return request != null && backend.equals(request.backend) && request.snapshot.equals(snapshot);

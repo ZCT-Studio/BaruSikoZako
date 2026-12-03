@@ -426,6 +426,28 @@ public final class BackupApiHost implements AutoCloseable {
         }
 
         @Override
+        public CompletionStage<Optional<PendingRollback>> pendingRollback() {
+            return read(() -> {
+                requireActive();
+                requireViewAny();
+                return operations.pendingRollback();
+            });
+        }
+
+        @Override
+        public CompletionStage<RestartResult> requestRollbackRestart(boolean immediate) {
+            return read(() -> {
+                if (closed) return RestartResult.FAILED;
+                if (!access.isActive() || !access.mayRestoreAny()) return RestartResult.NOT_AUTHORIZED;
+                var result = operations.requestRollbackRestart(access.owner(),
+                    Optional.ofNullable(lastOperators.get(access.owner())), immediate);
+                if (result == RestartResult.REQUESTED) reportOperation(BackupEvent.Kind.ROLLBACK_RESTART_REQUESTED);
+                else if (result == RestartResult.FAILED) reportOperation(BackupEvent.Kind.ROLLBACK_RESTART_FAILED);
+                return result;
+            });
+        }
+
+        @Override
         public CompletionStage<java.util.List<ModInfo>> mods() {
             return read(() -> {
                 requireActive();
@@ -595,6 +617,11 @@ public final class BackupApiHost implements AutoCloseable {
         }
         default ServiceStatus status() throws IOException { throw new UnsupportedOperationException("Service status unavailable"); }
         default VersionInfo version() throws IOException { throw new UnsupportedOperationException("Version information unavailable"); }
+        default Optional<BackupService.PendingRollback> pendingRollback() throws IOException { return Optional.empty(); }
+        default BackupService.RestartResult requestRollbackRestart(String actor,
+                Optional<BackupService.BackupOperator> operator, boolean immediate) throws IOException {
+            return BackupService.RestartResult.UNSUPPORTED;
+        }
         default java.util.List<BackupService.ModInfo> mods() throws IOException { return java.util.List.of(); }
 
         /**

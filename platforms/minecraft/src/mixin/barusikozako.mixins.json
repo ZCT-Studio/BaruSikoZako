@@ -6,6 +6,7 @@
   "client": ["ClientStorageRestore"],
   "mixins": [
     "EmptyServerCaptureMixin",
+    "RollbackLoginGuard",
     "SavedDataObservation",
     "SavedDataQueue",
     "ServerSaveObservation",

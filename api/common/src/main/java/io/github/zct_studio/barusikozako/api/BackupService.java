@@ -71,6 +71,30 @@ public interface BackupService {
     }
 
     /**
+     * 查询当前世界是否存在已持久化的待执行回滚任务。
+     * 查询使用仓库查看权限；宿主不支持或当前无待执行回滚时返回空值。
+     */
+    default CompletionStage<Optional<PendingRollback>> pendingRollback() {
+        return java.util.concurrent.CompletableFuture.completedStage(Optional.empty());
+    }
+
+    /**
+     * 在存在已持久化待执行回滚任务时，按宿主配置请求安全重启（带倒计时）。
+     * 重启能力遵循现有集成授权（需要恢复权限）。
+     */
+    default CompletionStage<RestartResult> requestRollbackRestart() {
+        return requestRollbackRestart(false);
+    }
+
+    /**
+     * 在存在已持久化待执行回滚任务时请求安全重启。
+     * {@code immediate} 为 {@code true} 时跳过倒计时立即执行重启。
+     */
+    default CompletionStage<RestartResult> requestRollbackRestart(boolean immediate) {
+        return java.util.concurrent.CompletableFuture.completedStage(RestartResult.UNSUPPORTED);
+    }
+
+    /**
      * 已注册后端与已激活拓展的真实模组元数据。id 是加载器标识，name 是模组显示名，
      * 便于界面展示；宿主不支持时返回空列表。
      */
@@ -281,4 +305,18 @@ public interface BackupService {
     enum Consistency { STRICT, RELAXED }
 
     enum Availability { AVAILABLE, TEMPORARILY_UNAVAILABLE, UNSUPPORTED }
+
+    /** 已持久化的待执行回滚任务描述；恢复点回滚时 snapshot 为空，recovery 为 true */
+    record PendingRollback(Optional<SnapshotRef> snapshot, String targetId, boolean recovery) {
+        public PendingRollback {
+            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(targetId);
+            if (targetId.isBlank()) throw new IllegalArgumentException("missing rollback targetId");
+        }
+    }
+
+    /** 安全重启请求结果 */
+    enum RestartResult {
+        REQUESTED, ALREADY_REQUESTED, NO_PENDING_ROLLBACK, UNSUPPORTED, NOT_AUTHORIZED, FAILED
+    }
 }

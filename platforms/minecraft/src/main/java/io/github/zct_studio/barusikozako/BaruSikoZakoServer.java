@@ -73,6 +73,7 @@ public final class BaruSikoZakoServer {
         final java.util.concurrent.atomic.AtomicBoolean cleanCommandPending = new java.util.concurrent.atomic.AtomicBoolean();
         final Map<CommandActor, CleanPlan> cleanPlans = new java.util.HashMap<>();
         final Map<CommandActor, DeletePlan> deletePlans = new java.util.HashMap<>();
+        final Map<CommandActor, RollbackNowPlan> rollbackNowPlans = new java.util.HashMap<>();
         volatile FabricOperations operations;
         final Set<UUID> restoreNoticeRecipients;
         /** 服务器事件分发：在独立线程回调集成，不占用游戏主线程 */
@@ -118,10 +119,12 @@ public final class BaruSikoZakoServer {
 
     private record CleanPlan(UUID token, FabricOperations.CleanSelection selection, Instant expiresAt) {}
     private record DeletePlan(UUID token, SnapshotRef snapshot, Set<String> expectedSnapshots, int dependants, Instant expiresAt) {}
+    private record RollbackNowPlan(UUID token, BackupService.SnapshotInfo snapshot, Instant expiresAt) {}
 
     private volatile WorldWorkers workers;
     private volatile BackupService operator;
     private volatile BackupProgressDisplay progressDisplay;
+    private volatile RollbackRestartController restartController;
     private volatile BackupApiHost.Binding commandBinding;
     private static volatile WorldCapture capture;
     private static volatile boolean empty;
@@ -316,8 +319,9 @@ public final class BaruSikoZakoServer {
                 if (!BackendRegistry.registered().containsKey(config.backendKeyword()) &&
                     !config.backendKeyword().equals(configuredBackend()))
                     throw new IllegalArgumentException("Backend is not installed: " + config.backendKeyword());
-            }, ServerConfig::stripLegacyAuthorization))
-            .then(configCommand("api", ApiConfig.defaults(), values -> ApiConfig.parse(values)))
+            }, ServerConfig::stripLegacyAuthorization)
+                .then(configTree(Commands.literal("api"), "api", ApiConfig.defaults(),
+                    values -> ApiConfig.parse(values), Function.identity())))
             .then(Commands.literal("list")
                 .executes(observeCommand(context -> list(context.getSource(), 1)))
                 .then(Commands.literal("page").then(Commands.argument("page",
@@ -335,11 +339,7 @@ public final class BaruSikoZakoServer {
             .then(snapshotCommand("verify",
                 snapshot -> new BackupRequest.Verify(snapshot, BackupRequest.VerificationLevel.FULL)))
             .then(deleteCommand())
-            .then(snapshotSelection("rollback", (source, snapshot) -> {
-                if (snapshot.consistency() == BackupService.Consistency.RELAXED)
-                    Chat.line(source, Chat.Tone.WARNING, Translations.text(source, "notice.relaxed_restore"));
-                return submit(source, new BackupRequest.Restore(snapshot.snapshot(), SOURCE));
-            }))
+            .then(rollbackCommand())
             .then(taskCommand("cancel", true))
             .then(Commands.literal("recovery")
                 .then(recoverySelector(false, false))
@@ -518,6 +518,88 @@ public final class BaruSikoZakoServer {
             return 1;
         }
         return submit(source, new BackupRequest.Delete(plan.snapshot()), plan.expectedSnapshots());
+    }
+
+    private LiteralArgumentBuilder<CommandSourceStack> rollbackCommand() {
+        return Commands.literal("rollback")
+            .then(Commands.literal("fromuuid").then(Commands.argument("uuid", StringArgumentType.word())
+                .executes(observeCommand(context -> withId(context.getSource(),
+                    StringArgumentType.getString(context, "uuid"),
+                    (source, snapshot) -> executeRollback(source, snapshot, false))))
+                .then(Commands.literal("now").executes(observeCommand(context -> withId(context.getSource(),
+                    StringArgumentType.getString(context, "uuid"), this::requestImmediateRollback))))))
+            .then(Commands.literal("fullname").then(Commands.argument("folder", StringArgumentType.word())
+                .executes(observeCommand(context -> withSnapshotFolder(context.getSource(),
+                    StringArgumentType.getString(context, "folder"),
+                    (source, snapshot) -> executeRollback(source, snapshot, false))))
+                .then(Commands.literal("now").executes(observeCommand(context -> withSnapshotFolder(context.getSource(),
+                    StringArgumentType.getString(context, "folder"), this::requestImmediateRollback))))))
+            .then(Commands.argument("time", StringArgumentType.greedyString())
+                .suggests((context, builder) -> suggestSnapshots(builder, item -> item.createdAt().toString()))
+                .executes(observeCommand(context -> {
+                    var arg = StringArgumentType.getString(context, "time").strip();
+                    if (arg.startsWith("y-") || arg.startsWith("n-")) return confirmImmediateRollback(context.getSource(), arg);
+                    if (arg.endsWith(" now")) {
+                        var timePart = arg.substring(0, arg.length() - 4).strip();
+                        return withSnapshotTime(context.getSource(), timePart, this::requestImmediateRollback);
+                    }
+                    return withSnapshotTime(context.getSource(), arg,
+                        (source, snapshot) -> executeRollback(source, snapshot, false));
+                })));
+    }
+
+    private int requestImmediateRollback(CommandSourceStack source, BackupService.SnapshotInfo snapshot) {
+        var session = workers;
+        if (session == null) {
+            Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "rollback.now.unavailable"));
+            return 0;
+        }
+        var actor = CommandActor.of(source);
+        var now = Instant.now();
+        final UUID token;
+        synchronized (session.rollbackNowPlans) {
+            session.rollbackNowPlans.values().removeIf(plan -> !plan.expiresAt().isAfter(now));
+            if (!session.rollbackNowPlans.containsKey(actor) && session.rollbackNowPlans.size() >= 64) {
+                Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "rollback.now.unavailable"));
+                return 0;
+            }
+            token = UUID.randomUUID();
+            session.rollbackNowPlans.put(actor, new RollbackNowPlan(token, snapshot, now.plusSeconds(300)));
+        }
+        Chat.line(source, Chat.Tone.WARNING,
+            Chat.text(Translations.text(source, "rollback.now.preview")),
+            Chat.copy(token.toString(), token.toString()));
+        return 1;
+    }
+
+    private int confirmImmediateRollback(CommandSourceStack source, String confirmation) {
+        var session = workers;
+        if (session == null) {
+            Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "rollback.now.unavailable"));
+            return 0;
+        }
+        var actor = CommandActor.of(source);
+        final RollbackNowPlan plan;
+        synchronized (session.rollbackNowPlans) {
+            plan = session.rollbackNowPlans.get(actor);
+            if (plan == null || !plan.expiresAt().isAfter(Instant.now())
+                || !(confirmation.equals("y-" + plan.token()) || confirmation.equals("n-" + plan.token()))) {
+                Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "rollback.now.invalid"));
+                return 0;
+            }
+            session.rollbackNowPlans.remove(actor);
+        }
+        if (confirmation.startsWith("n-")) {
+            Chat.line(source, Chat.Tone.INFO, Translations.text(source, "rollback.now.cancelled"));
+            return 1;
+        }
+        return executeRollback(source, plan.snapshot(), true);
+    }
+
+    private int executeRollback(CommandSourceStack source, BackupService.SnapshotInfo snapshot, boolean immediateRestart) {
+        if (snapshot.consistency() == BackupService.Consistency.RELAXED)
+            Chat.line(source, Chat.Tone.WARNING, Translations.text(source, "notice.relaxed_restore"));
+        return submit(source, new BackupRequest.Restore(snapshot.snapshot(), SOURCE), Set.of(), immediateRestart);
     }
 
     private LiteralArgumentBuilder<CommandSourceStack> snapshotSelection(
@@ -703,10 +785,13 @@ public final class BaruSikoZakoServer {
         }
         var world = running.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
         var eventHost = host;
+        var controller = restartController;
         var actor = source.getTextName();
         CompletableFuture.runAsync(() -> {
             try {
-                boolean cancelled = WorldStartupGate.cancelQueuedRestore(world.toRealPath(), recovery);
+                boolean cancelled = controller != null
+                    ? controller.cancelQueuedAndCountdown(recovery, eventHost, actor)
+                    : WorldStartupGate.cancelQueuedRestore(world.toRealPath(), recovery);
                 if (cancelled) reportOperation(eventHost,
                     recovery ? BackupEvent.Kind.CANCEL_RECOVERY : BackupEvent.Kind.CANCEL_ROLLBACK, actor);
                 running.execute(() -> {
@@ -975,6 +1060,8 @@ public final class BaruSikoZakoServer {
         if (session != null) session.context.updatePlayers(server.getPlayerList().getPlayerCount());
         var display = progressDisplay;
         if (display != null) display.tick(server);
+        var restart = restartController;
+        if (restart != null) restart.tick(server);
         if (!firstPlayerNoticeSent) {
             for (var player : server.getPlayerList().getPlayers()) {
                 var source = player.createCommandSourceStack();
@@ -1016,7 +1103,13 @@ public final class BaruSikoZakoServer {
     private LiteralArgumentBuilder<CommandSourceStack> configCommand(
         String filename, Map<String, String> defaults, YamlSettings.Validator validator,
         Function<Map<String, String>, Map<String, String>> migrator) {
-        return Commands.literal("config").executes(observeCommand(context -> configPath(context.getSource(), filename)))
+        return configTree(Commands.literal("config"), filename, defaults, validator, migrator);
+    }
+
+    private LiteralArgumentBuilder<CommandSourceStack> configTree(
+        LiteralArgumentBuilder<CommandSourceStack> node, String filename, Map<String, String> defaults,
+        YamlSettings.Validator validator, Function<Map<String, String>, Map<String, String>> migrator) {
+        return node.executes(observeCommand(context -> configPath(context.getSource(), filename)))
             .then(Commands.literal("get").then(Commands.argument("key", StringArgumentType.word())
                 .suggests((context, builder) -> suggestConfigKeys(defaults, builder))
                 .executes(observeCommand(context -> configGet(context.getSource(), filename, defaults,
@@ -1169,9 +1262,12 @@ public final class BaruSikoZakoServer {
                     Files.createDirectories(staging);
                     capture = new WorldCapture(world, ServerRepository.checkPath(staging, world), config);
                 }
+                var progressCfg = ProgressConfig.load(LoaderBridge.configDirectory().resolve("barusikozako"));
+                var restart = new RollbackRestartController(world, () -> server, progressCfg.rollback());
+                restartController = restart;
                 var operations = new FabricOperations(config, api, world, capture, backend,
                     server.isDedicatedServer() || WorldStartupGate.canRestoreClientWorld(world),
-                    () -> server);
+                    () -> server, restart);
                 session.operations = operations;
                 activeBackend = config.backendKeyword();
                 backupIntervalSeconds = config.backupIntervalSeconds();
@@ -1181,8 +1277,7 @@ public final class BaruSikoZakoServer {
                 commandBinding = running.bind("server-operator", new Grant(Map.of(REPOSITORY, EnumSet.allOf(Right.class)),
                     Set.of(SOURCE), Set.of(SOURCE)));
                 operator = commandBinding.service();
-                progressDisplay = new BackupProgressDisplay(
-                    ProgressConfig.load(LoaderBridge.configDirectory().resolve("barusikozako")),
+                progressDisplay = new BackupProgressDisplay(progressCfg,
                     this::visibleTasks, operations::relaxedCapture);
                 if (config.backupIntervalSeconds() > 0) {
                     var scheduled = running.bind("server-scheduler", new Grant(Map.of(REPOSITORY, EnumSet.of(Right.BACKUP)),
@@ -1295,6 +1390,7 @@ public final class BaruSikoZakoServer {
         WorldWorkers session;
         WorldCapture current;
         BackupProgressDisplay display;
+        RollbackRestartController restart;
         synchronized (this) {
             session = workers;
             workers = null;
@@ -1308,7 +1404,10 @@ public final class BaruSikoZakoServer {
             capture = null;
             display = progressDisplay;
             progressDisplay = null;
+            restart = restartController;
+            restartController = null;
         }
+        if (restart != null) restart.close();
         if (display != null) display.close();
         if (session != null) session.close();
         if (current != null) {
@@ -1629,10 +1728,15 @@ public final class BaruSikoZakoServer {
     }
 
     private int submit(CommandSourceStack source, BackupRequest request) {
-        return submit(source, request, Set.of());
+        return submit(source, request, Set.of(), false);
     }
 
     private int submit(CommandSourceStack source, BackupRequest request, Set<String> confirmedDeleteSnapshots) {
+        return submit(source, request, confirmedDeleteSnapshots, false);
+    }
+
+    private int submit(CommandSourceStack source, BackupRequest request, Set<String> confirmedDeleteSnapshots,
+                       boolean immediateRestart) {
         var service = service(source);
         if (service == null) return 0;
         var binding = commandBinding;
@@ -1670,6 +1774,29 @@ public final class BaruSikoZakoServer {
                         lastBackupResult = result;
                     }
                     sendResult(source, service, accepted.id(), request, result);
+                    if (result instanceof TaskResult.RestoreQueued) {
+                        var restart = restartController;
+                        if (restart != null && (immediateRestart || restart.isAutoRestartEnabled())) {
+                            UUID initiatorId = operator(source).flatMap(BackupService.BackupOperator::id).orElse(null);
+                            try {
+                                var outcome = restart.request(source.getTextName(), initiatorId, immediateRestart);
+                                var eventHost = host;
+                                if (outcome == BackupService.RestartResult.REQUESTED) {
+                                    reportOperation(eventHost, BackupEvent.Kind.ROLLBACK_RESTART_REQUESTED, source.getTextName());
+                                } else if (outcome == BackupService.RestartResult.FAILED) {
+                                    reportOperation(eventHost, BackupEvent.Kind.ROLLBACK_RESTART_FAILED, source.getTextName());
+                                    Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "rollback.restart.failed"));
+                                } else if (outcome == BackupService.RestartResult.UNSUPPORTED && immediateRestart) {
+                                    Chat.line(source, Chat.Tone.WARNING, Translations.text(source, "rollback.restart.unsupported"));
+                                } else if (outcome == BackupService.RestartResult.ALREADY_REQUESTED) {
+                                    Chat.line(source, Chat.Tone.WARNING, Translations.text(source, "rollback.restart.already_requested"));
+                                }
+                            } catch (IOException restartError) {
+                                LOG.log(System.Logger.Level.WARNING, "Could not request rollback restart", restartError);
+                                Chat.line(source, Chat.Tone.FAILURE, Translations.text(source, "rollback.restart.failed"));
+                            }
+                        }
+                    }
                 }
             });
             String key = request.kind() == BackupRequest.Kind.BACKUP ? "command.backup_requested_prefix" :
