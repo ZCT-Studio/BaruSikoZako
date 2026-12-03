@@ -13,11 +13,16 @@ import io.github.zct_studio.barusikozako.core.StagedDirectoryView;
 import io.github.zct_studio.barusikozako.platform.RestoreWindow;
 import io.github.zct_studio.barusikozako.zstd.ZstdProvider;
 import io.github.zct_studio.barusikozako.zstd.ZstdRepository;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -75,6 +80,11 @@ public final class Workstation {
     /** 仓库位于 <游戏根>/barusikozako/<世界名>/<后端>，与游戏内一致。 */
     public Path repositoryPath() {
         return gameRoot.resolve("barusikozako").resolve(world.getFileName()).resolve(config.backendKeyword());
+    }
+
+    /** 暂存目录位于 <游戏根>/barusikozako/<世界名>/.staging，按存档隔离以避免并发备份互相清理。 */
+    public Path stagingPath() {
+        return gameRoot.resolve("barusikozako").resolve(world.getFileName()).resolve(".staging");
     }
 
     /** 操作进度与消息回调，供 CLI 与 GUI 共用。 */
@@ -207,32 +217,72 @@ public final class Workstation {
         }
         var exclusions = BackupExclusions.load(configDir, worldRoot, false,
             config.parseGitignore(), config.parsePteroignore(), gameRoot);
-        var staging = gameRoot.resolve("barusikozako").resolve(".staging");
+        var staging = stagingPath();
         Files.createDirectories(staging);
-        StagedDirectoryView.cleanupAbandoned(staging);
+        var canonicalStaging = staging.toRealPath();
+        if (canonicalStaging.startsWith(worldRoot) || worldRoot.startsWith(canonicalStaging))
+            throw new IOException("Staging directory overlaps the world directory");
         var budget = new StagedDirectoryView.CopyBudget(config.readLimits().contentBytes(),
             config.readLimits().entries(), 128);
         long started = System.nanoTime();
         var logical = new java.util.concurrent.atomic.AtomicLong();
-        try (var captured = StagedDirectoryView.copy(worldRoot, staging, budget, () -> {}, (file, target, size) -> false);
-             var repo = open(mode, baseline)) {
-            listener.message("Backing up " + worldRoot + " (" + mode + ")");
-            long known = captured.totalBytes();
-            new BackupEngine().backup(captured, repo, snapshot, operation, config.readLimits(), () -> {},
-                () -> {}, processed -> {
-                    logical.set(processed);
-                    listener.progress(processed, known > 0 ? known : -1);
-                }, config.readBytesPerSecond(), exclusions, lines ->
-                    lines.forEach(line -> listener.message("ignore rule: " + line)));
-            var elapsed = Duration.ofNanos(System.nanoTime() - started);
-            try {
-                repo.recordStats(snapshot.id(), elapsed, logical.get());
-            } catch (IOException ignored) {
-                // 统计仅用于展示，不影响快照可用性
+        try (var stagingLock = lockStaging(canonicalStaging)) {
+            StagedDirectoryView.cleanupAbandoned(canonicalStaging);
+            try (var captured = StagedDirectoryView.copy(worldRoot, canonicalStaging, budget, () -> {}, (file, target, size) -> false);
+                 var repo = open(mode, baseline)) {
+                listener.message("Backing up " + worldRoot + " (" + mode + ")");
+                long known = captured.totalBytes();
+                new BackupEngine().backup(captured, repo, snapshot, operation, config.readLimits(), () -> {},
+                    () -> {}, processed -> {
+                        logical.set(processed);
+                        listener.progress(processed, known > 0 ? known : -1);
+                    }, config.readBytesPerSecond(), exclusions, lines ->
+                        lines.forEach(line -> listener.message("ignore rule: " + line)));
+                var elapsed = Duration.ofNanos(System.nanoTime() - started);
+                try {
+                    repo.recordStats(snapshot.id(), elapsed, logical.get());
+                } catch (IOException ignored) {
+                    // 统计仅用于展示，不影响快照可用性
+                }
+                listener.message("Backup committed: " + snapshotFolderName(snapshot));
             }
-            listener.message("Backup committed: " + snapshotFolderName(snapshot));
         }
         return resolveByUuid(snapshot.id().toString());
+    }
+
+    private static Closeable lockStaging(Path staging) throws IOException {
+        var lockFile = staging.resolve(".staging.lock");
+        var channel = FileChannel.open(lockFile, StandardOpenOption.WRITE, StandardOpenOption.CREATE,
+            LinkOption.NOFOLLOW_LINKS);
+        FileLock lock;
+        try {
+            lock = channel.tryLock();
+        } catch (OverlappingFileLockException overlap) {
+            var busy = new IOException("Staging directory is already in use: " + staging, overlap);
+            closeQuietly(channel, busy);
+            throw busy;
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            closeQuietly(channel, failure);
+            throw failure;
+        }
+        if (lock == null) {
+            var busy = new IOException("Staging directory is already in use: " + staging);
+            closeQuietly(channel, busy);
+            throw busy;
+        }
+        return () -> {
+            try (channel; lock) {
+                // 释放暂存目录进程锁；保留锁文件避免跨进程删除竞态
+            }
+        };
+    }
+
+    private static void closeQuietly(FileChannel channel, Throwable primary) {
+        try {
+            channel.close();
+        } catch (IOException closing) {
+            primary.addSuppressed(closing);
+        }
     }
 
     public BackupEngine.Verification verify(UUID id, Progress progress) throws IOException {

@@ -50,4 +50,11 @@ val configChecks = tasks.register<JavaExec>("configChecks") {
     mainClass.set("io.github.zct_studio.barusikozako.standalone.ConfigChecks")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
 }
-tasks.named("check") { dependsOn(configChecks) }
+val stagingChecks = tasks.register<JavaExec>("stagingChecks") {
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    description = "Verifies Standalone per-world staging isolation and cross-process locking."
+    classpath = configFixture.runtimeClasspath
+    mainClass.set("io.github.zct_studio.barusikozako.standalone.StagingConcurrencyChecks")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
+}
+tasks.named("check") { dependsOn(configChecks, stagingChecks) }

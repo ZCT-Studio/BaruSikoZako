@@ -5,6 +5,11 @@ Please read [CHANGELOG.README.md](CHANGELOG.README.md)!
 
 ## [Unreleased / 未发布]
 
+### Fixed / 修复
+
+- Isolated the standalone workstation staging directory per world with a cross-process lock so concurrent backups of different worlds under the same game root no longer delete each other's staging files, and concurrent backups of the same world fail clearly.
+<br> 为独立工作站的暂存目录按存档隔离并增加跨进程锁，修复同一游戏根目录下并发备份不同存档时后启动任务误删前一个任务暂存文件的问题，并对同一存档的并发备份给出明确占用提示。
+
 ## [1.4.0] - 2026-12-02
 
 ### Added / 新增
