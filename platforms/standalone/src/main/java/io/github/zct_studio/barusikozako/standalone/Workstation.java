@@ -231,11 +231,10 @@ public final class Workstation {
             try (var captured = StagedDirectoryView.copy(worldRoot, canonicalStaging, budget, () -> {}, (file, target, size) -> false);
                  var repo = open(mode, baseline)) {
                 listener.message("Backing up " + worldRoot + " (" + mode + ")");
-                long known = captured.totalBytes();
-                new BackupEngine().backup(captured, repo, snapshot, operation, config.readLimits(), () -> {},
-                    () -> {}, processed -> {
+                new BackupEngine().backupWithProgress(captured, repo, snapshot, operation, config.readLimits(), () -> {},
+                    () -> {}, (processed, total) -> {
                         logical.set(processed);
-                        listener.progress(processed, known > 0 ? known : -1);
+                        listener.progress(processed, total.orElse(-1));
                     }, config.readBytesPerSecond(), exclusions, lines ->
                         lines.forEach(line -> listener.message("ignore rule: " + line)));
                 var elapsed = Duration.ofNanos(System.nanoTime() - started);

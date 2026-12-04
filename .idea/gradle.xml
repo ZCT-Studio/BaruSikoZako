@@ -36,7 +36,6 @@
             <option value="$PROJECT_DIR$/app/mc1_20_1" />
             <option value="$PROJECT_DIR$/app/mc1_20_1/forge" />
             <option value="$PROJECT_DIR$/backends" />
-            <option value="$PROJECT_DIR$/backends/compression-zstd" />
             <option value="$PROJECT_DIR$/backends/spi" />
             <option value="$PROJECT_DIR$/backends/zstd" />
             <option value="$PROJECT_DIR$/build-logic" />

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 ZCT Studio
 
-package io.github.zct_studio.barusikozako.compression.zstd;
+package io.github.zct_studio.barusikozako.zstd;
 
 import com.github.luben.zstd.ZstdInputStream;
 import com.github.luben.zstd.ZstdOutputStream;
@@ -9,7 +9,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
-public final class ZstdStreams {
+final class ZstdStreams {
     private ZstdStreams() {}
 
     public static OutputStream compress(OutputStream target) throws IOException {

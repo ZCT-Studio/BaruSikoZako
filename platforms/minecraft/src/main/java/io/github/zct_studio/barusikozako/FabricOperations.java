@@ -546,19 +546,16 @@ final class FabricOperations implements BackupApiHost.Operations {
                 throw new IOException("Repository path changed during capture");
             UUID baseline = request.baseline().map(base -> parseId(base.snapshotId())).orElse(null);
             var archiveBytes = OptionalLong.empty();
-            long capturedBytes = view.totalBytes();
-            var knownTotal = capturedBytes > 0 ? OptionalLong.of(capturedBytes) : OptionalLong.empty();
             try (var zstd = backend.open(canonical, ServerRepository::forceDirectory, request.mode().name(),
                 request.mode() == BackupRequest.BackupMode.REBUILD ? null : baseline)) {
                 try {
-                    control.progress(0, knownTotal);
-                    new BackupEngine().backup(view, zstd, snapshot, operation, config.readLimits(), () -> {
+                    new BackupEngine().backupWithProgress(view, zstd, snapshot, operation, config.readLimits(), () -> {
                         if (!control.mayContinue()) throw new InterruptedIOException("Backup cancelled");
                     }, () -> {
                         if (!control.beginCommit()) throw new InterruptedIOException("Backup commit was not authorized");
-                    }, processed -> {
+                    }, (processed, total) -> {
                         bytes.set(processed);
-                        control.progress(processed, knownTotal);
+                        control.progress(processed, total);
                     }, config.backupReadBytesPerSecond(), exclusions, control::ignoreRules);
                 } catch (IOException | LinkageError failure) {
                     if (failure instanceof ManagedRepository.CommitUncertain) throw failure;

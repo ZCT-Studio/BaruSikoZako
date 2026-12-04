@@ -627,7 +627,6 @@ public final class BackupApiHost implements AutoCloseable {
         /**
          * 宿主权威的运行时版本信息（游戏版本、主模组版本、后端版本）。每次备份提交时由
          * 宿主写入快照元数据，第三方集成无需、也无法自行伪造这些字段。默认返回空 Map，
-         * 例如独立运行的 javaagent 平台没有游戏版本概念。
          */
         default Map<String, String> runtimeMetadata() { return Map.of(); }
 

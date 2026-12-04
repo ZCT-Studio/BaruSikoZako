@@ -3,6 +3,7 @@
 
 package io.github.zct_studio.barusikozako.zstd;
 
+import io.github.zct_studio.barusikozako.backend.internal.VerifiedContent;
 import static io.github.zct_studio.barusikozako.zstd.ZstdRepository.CHUNK_INDEX;
 import static io.github.zct_studio.barusikozako.zstd.ZstdRepository.CHUNK_STAGE;
 import static io.github.zct_studio.barusikozako.zstd.ZstdRepository.MANIFEST;
@@ -10,7 +11,6 @@ import static io.github.zct_studio.barusikozako.zstd.ZstdRepository.MANIFEST;
 import io.github.zct_studio.barusikozako.backend.Entry;
 import io.github.zct_studio.barusikozako.backend.Repository;
 import io.github.zct_studio.barusikozako.backend.Snapshot;
-import io.github.zct_studio.barusikozako.compression.zstd.ZstdStreams;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -531,18 +531,19 @@ final class ZstdChunks {
         public void add(Entry entry, InputStream content) throws IOException {
             if (sealed || closed || failed) throw new IOException("chunk writer is unavailable");
             failed = true;
-            var fileDigest = ZstdRepository.sha256();
+            var fileDigest = content instanceof VerifiedContent ? null : ZstdRepository.sha256();
             if (!entry.directory()) {
                 for (long remaining = entry.size(); remaining > 0;) {
                     int length = (int) Math.min(remaining, BLOCK_BYTES);
                     if (content.readNBytes(block, 0, length) != length) throw new IOException("snapshot file shrank");
-                    fileDigest.update(block, 0, length);
+                    if (fileDigest != null) fileDigest.update(block, 0, length);
                     store(length);
                     remaining -= length;
                 }
                 if (content.read() != -1) throw new IOException("snapshot file grew");
             }
-            Manifest.item(manifest, entry, ZstdRepository.hex(fileDigest));
+            Manifest.item(manifest, entry, content instanceof VerifiedContent verified
+                ? verified.verifiedSha256() : ZstdRepository.hex(fileDigest));
             failed = false;
         }
 
@@ -803,11 +804,11 @@ final class ZstdChunks {
         public void add(Entry entry, InputStream content) throws IOException {
             if (sealed || closed || failed) throw new IOException("v4 chunk writer is unavailable");
             failed = true;
-            var fileDigest = ZstdRepository.sha256();
+            var fileDigest = content instanceof VerifiedContent ? null : ZstdRepository.sha256();
             if (!entry.directory()) {
                 if (cdc != null) {
                     cdc.chunk(content, entry.size(), block, (buf, off, len) -> {
-                        fileDigest.update(buf, off, len);
+                        if (fileDigest != null) fileDigest.update(buf, off, len);
                         storeChunk(buf, off, len);
                     });
                 } else {
@@ -815,14 +816,15 @@ final class ZstdChunks {
                     for (long remaining = entry.size(); remaining > 0;) {
                         int length = (int) Math.min(remaining, fixedSize);
                         if (content.readNBytes(block, 0, length) != length) throw new IOException("snapshot file shrank");
-                        fileDigest.update(block, 0, length);
+                        if (fileDigest != null) fileDigest.update(block, 0, length);
                         storeChunk(block, 0, length);
                         remaining -= length;
                     }
                     if (content.read() != -1) throw new IOException("snapshot file grew");
                 }
             }
-            Manifest.item(manifest, entry, ZstdRepository.hex(fileDigest));
+            Manifest.item(manifest, entry, content instanceof VerifiedContent verified
+                ? verified.verifiedSha256() : ZstdRepository.hex(fileDigest));
             failed = false;
         }
 

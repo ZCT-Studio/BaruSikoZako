@@ -61,7 +61,6 @@ function Install-FmlRuntime {
 
 $flags = @('--console=plain', '-PstrictReleaseNotices=true', '-Porg.gradle.java.installations.fromEnv=JAVA17_HOME,JAVA21_HOME,JAVA25_HOME', "-PgameVersion=$game")
 switch ($loader) {
-    'agent' { $flags += @('-PjavaAgent=true', '-Ploaders=agent') }
     { $_ -in 'fabric','quilt' } { $flags += @("-Ploaders=$loader", "-PdistributionLoader=$loader") }
     { $_ -in 'forge','neoforge' } { $flags += @("-Ploaders=$loader", (Install-FmlRuntime $loader $game)) }
     { $_ -in 'universal','fml' } {
@@ -79,7 +78,6 @@ $components = @($job.assets | ForEach-Object { $_.component })
 if ($components -notcontains 'api') { $flags += '-PnoApi' }
 if ($components -notcontains 'mod') { $flags += '-PnoMod' }
 $tasks = @('buildProducts', ':engine:core:check', ':engine:gitignore:check', ':backends:zstd:check', ':api:host:check')
-if ($loader -eq 'agent') { $tasks += ':platforms:javaagent:check' }
 if ($loader -in @('universal','fml')) {
     if ($components -contains 'mod') { $tasks += 'mergeJars' }
     if ($components -contains 'api') { $tasks += 'mergeApiJars' }

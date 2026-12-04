@@ -89,7 +89,6 @@ int permission = /*? if mc < 1.21.11 {*/3/*?} else {*/4/*?}*/;
 ```powershell
 .\gradlew.bat '-PgameVersion=26.3' '-Ploaders=fabric' :app:mc26_3:fabric:assemble :api:mc26_3:fabric:assemble
 .\gradlew.bat '-PgameVersion=1.21.1' '-Ploaders=forge,neoforge' buildProducts
-.\gradlew.bat '-PgameVersion=26.3' '-Ploaders=agent' -PjavaAgent=true buildProducts
 .\gradlew.bat :backends:zstd:check :engine:core:recoveryFaults
 ```
 
@@ -117,7 +116,6 @@ int permission = /*? if mc < 1.21.11 {*/3/*?} else {*/4/*?}*/;
 | --- | --- |
 | `mod` | `barusikozako-v0.5.0+fabric26.3.jar` |
 | `api` | `barusikozako_api-v0.5.0+fabric26.3.jar` |
-| `agent` | `barusikozako-v0.5.0+agent26.3.jar`，用于原版服务端 |
 
 Fabric 与 Quilt 的产物分别使用各自的加载器和游戏版本标识。不同版本和平台的安装包可以并存。
 

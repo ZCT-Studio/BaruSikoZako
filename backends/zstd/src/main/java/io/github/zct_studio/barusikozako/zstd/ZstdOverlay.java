@@ -3,6 +3,7 @@
 
 package io.github.zct_studio.barusikozako.zstd;
 
+import io.github.zct_studio.barusikozako.backend.internal.VerifiedContent;
 import io.github.zct_studio.barusikozako.backend.Entry;
 import io.github.zct_studio.barusikozako.backend.Repository;
 import java.io.BufferedInputStream;
@@ -126,6 +127,14 @@ final class ZstdOverlay {
             var prior = base.remove(entry.path());
             if (entry.directory() || prior == null || prior.entry().directory() || prior.entry().size() != entry.size()) {
                 payload.add(entry, input);
+            } else if (input instanceof VerifiedContent verified) {
+                if (verified.expectedSha256().equals(prior.sha256())) {
+                    while (verified.read(buffer) != -1) checkpoint.enter();
+                    Manifest.item(inherited, entry, verified.verifiedSha256());
+                } else {
+                    payload.add(entry, verified);
+                    verified.verifiedSha256();
+                }
             } else {
                 String digest = hash(entry, input, buffer, checkpoint);
                 if (digest.equals(prior.sha256())) {

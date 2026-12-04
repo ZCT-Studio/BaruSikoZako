@@ -3,10 +3,10 @@
 
 package io.github.zct_studio.barusikozako.zstd;
 
+import io.github.zct_studio.barusikozako.backend.internal.VerifiedContent;
 import io.github.zct_studio.barusikozako.backend.Entry;
 import io.github.zct_studio.barusikozako.backend.Repository;
 import io.github.zct_studio.barusikozako.backend.Snapshot;
-import io.github.zct_studio.barusikozako.compression.zstd.ZstdStreams;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -1428,19 +1428,20 @@ public final class ZstdRepository implements io.github.zct_studio.barusikozako.b
             header.setModTime(java.nio.file.attribute.FileTime.from(
                 entry.modifiedAt() == null ? java.time.Instant.EPOCH : entry.modifiedAt()));
             tar.putArchiveEntry(header);
-            var digest = sha256();
+            var digest = content instanceof VerifiedContent ? null : sha256();
             long remaining = entry.size();
             if (!entry.directory()) {
                 for (int count; (count = content.read(buffer)) != -1; ) {
                     if (count > remaining) throw new IOException("source file grew: " + entry.path());
                     tar.write(buffer, 0, count);
-                    digest.update(buffer, 0, count);
+                    if (digest != null) digest.update(buffer, 0, count);
                     remaining -= count;
                 }
             }
             if (remaining != 0) throw new IOException("source file shrank: " + entry.path());
             tar.closeArchiveEntry();
-            Manifest.item(manifest, entry, hex(digest));
+            Manifest.item(manifest, entry, content instanceof VerifiedContent verified
+                ? verified.verifiedSha256() : hex(digest));
             failedEntry = false;
         }
 

@@ -36,7 +36,6 @@ body:
         - NeoForge
         - Standalone GUI
         - Standalone CLI
-        - JavaAgent
     validations:
       required: true
 

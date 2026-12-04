@@ -225,7 +225,7 @@ final class WorldCapture implements io.github.zct_studio.barusikozako.platform.C
                 try {
                     LOG.info("Background capture started at world tick {}", worldTick);
                     var limits = config.readLimits();
-                    view = StagedDirectoryView.copyLive(world, stagingParent,
+                    view = StagedDirectoryView.copyLiveForBackup(world, stagingParent,
                         new StagedDirectoryView.CopyBudget(limits.contentBytes(), limits.entries(), 128), () -> {
                             if (request.result.isDone() || !request.mayContinue() || stopped)
                                 throw new InterruptedIOException("World capture was cancelled or server stopped");

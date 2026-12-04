@@ -4,6 +4,7 @@
 package io.github.zct_studio.barusikozako.core;
 
 import io.github.zct_studio.barusikozako.backend.Entry;
+import io.github.zct_studio.barusikozako.backend.internal.VerifiedContent;
 import io.github.zct_studio.barusikozako.backend.Repository;
 import io.github.zct_studio.barusikozako.backend.Snapshot;
 import io.github.zct_studio.barusikozako.platform.ReadView;
@@ -25,7 +26,9 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.LongConsumer;
 
 /** 同步发动机操作。调用者将它们安排到应用程序线程之外 */
@@ -64,10 +67,35 @@ public final class BackupEngine {
                        Checkpoint checkpoint, Repository.CommitGate gate, LongConsumer progress, long readBytesPerSecond,
                        BackupExclusions exclusions, java.util.function.Consumer<List<String>> ruleNotice)
         throws IOException {
+        backup(view, repository, snapshot, operationId, limits, checkpoint, gate, progress, null,
+            readBytesPerSecond, exclusions, ruleNotice);
+    }
+
+    /** Reports the filtered total before the repository writer starts reading archive content. */
+    public void backupWithProgress(ReadView view, Repository repository, Snapshot snapshot, UUID operationId, Limits limits,
+                                   Checkpoint checkpoint, Repository.CommitGate gate,
+                                   BiConsumer<Long, OptionalLong> progress, long readBytesPerSecond,
+                                   BackupExclusions exclusions, java.util.function.Consumer<List<String>> ruleNotice)
+        throws IOException {
+        backup(view, repository, snapshot, operationId, limits, checkpoint, gate, null, progress,
+            readBytesPerSecond, exclusions, ruleNotice);
+    }
+
+    private void backup(ReadView view, Repository repository, Snapshot snapshot, UUID operationId, Limits limits,
+                        Checkpoint checkpoint, Repository.CommitGate gate, LongConsumer progress,
+                        BiConsumer<Long, OptionalLong> detailedProgress, long readBytesPerSecond,
+                        BackupExclusions exclusions, java.util.function.Consumer<List<String>> ruleNotice)
+        throws IOException {
         try (view) {
             var scoped = exclusions == null ? null : new WorldBackupView(view, exclusions, limits, checkpoint);
+            if (detailedProgress != null) {
+                long bytes = scoped == null ? view.totalBytes() : logicalBytes(scoped, limits, checkpoint);
+                var total = bytes < 0 ? OptionalLong.empty() : OptionalLong.of(bytes);
+                detailedProgress.accept(0L, total);
+                progress = processed -> detailedProgress.accept(processed, total);
+            }
             writeBackup(scoped == null ? view : scoped, repository, snapshot, operationId, limits, checkpoint, gate,
-                progress, readBytesPerSecond);
+                progress, readBytesPerSecond, view instanceof StagedDirectoryView staged ? staged : null);
             if (scoped != null) {
                 var lines = scoped.descriptions();
                 if (!lines.isEmpty()) {
@@ -80,10 +108,28 @@ public final class BackupEngine {
         }
     }
 
+    private static long logicalBytes(ReadView view, Limits limits, Checkpoint checkpoint) throws IOException {
+        long bytes = 0;
+        long entries = 0;
+        try (var session = view.openSession()) {
+            for (;;) {
+                checkpoint.check();
+                var item = session.next();
+                if (item == null) return bytes;
+                if (item.size() == ReadView.Item.UNKNOWN_SIZE)
+                    throw new IOException("stream length must be known for this development writer");
+                if (++entries > limits.entries() || item.size() > limits.contentBytes() - bytes)
+                    throw new IOException("snapshot exceeds the entry or content budget");
+                bytes += item.size();
+            }
+        }
+    }
+
     private void writeBackup(ReadView view, Repository repository, Snapshot snapshot, UUID operationId, Limits limits,
                              Checkpoint checkpoint, Repository.CommitGate gate, LongConsumer progress,
-                             long readBytesPerSecond) throws IOException {
+                             long readBytesPerSecond, StagedDirectoryView staged) throws IOException {
         long bytes = 0;
+        byte[] verificationBuffer = null;
         var measured = new ByteProgress(progress);
         var pacing = new ReadPacing(readBytesPerSecond);
         var seen = new HashMap<List<String>, Boolean>();
@@ -101,16 +147,29 @@ public final class BackupEngine {
                 try (var content = item.directory() ? InputStream.nullInputStream() : session.openContent()) {
                     writer.add(entry, paced(content, pacing, checkpoint, measured), () ->
                         paced(session.reopenContent(), pacing, checkpoint, null));
+                    if (content instanceof VerifiedContent verified) {
+                        if (verified.read() != -1) {
+                            // Some backends reuse an entry without consuming its input.
+                            if (verificationBuffer == null) verificationBuffer = new byte[64 * 1024];
+                            while (verified.read(verificationBuffer) != -1) checkpoint.check();
+                        }
+                        verified.verifiedSha256();
+                    }
                 }
                 bytes += entry.size();
             }
             checkpoint.check();
-            measured.finish();
+            if (staged != null) staged.verifyUnconsumed(checkpoint, pacing);
+            progress.accept(bytes);
             writer.commit(gate);
         }
     }
 
     private static InputStream paced(InputStream content, ReadPacing pacing, Checkpoint checkpoint, ByteProgress measured) {
+        if (content instanceof VerifiedContent verified) {
+            verified.wrapReader(input -> paced(input, pacing, checkpoint, measured));
+            return verified;
+        }
         return new FilterInputStream(content) {
             @Override public int read() throws IOException {
                 pacing.beforeRead(checkpoint);

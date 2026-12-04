@@ -8,7 +8,7 @@ body:
     attributes:
       label: Target Component · 目标模块
       description: Enter the component or area this request applies to. / 请填写该建议涉及的模块或功能范围。
-      placeholder: "e.g. In-game Commands, Zstd / GC, Online Capture, Recovery, Standalone GUI/CLI, JavaAgent, API"
+      placeholder: "e.g. In-game Commands, Zstd / GC, Online Capture, Recovery, Standalone GUI/CLI, API"
     validations:
       required: true
 

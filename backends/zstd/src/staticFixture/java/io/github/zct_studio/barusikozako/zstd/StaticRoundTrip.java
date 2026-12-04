@@ -45,6 +45,7 @@ public final class StaticRoundTrip {
             exerciseBlockRetentionPools(work);
             DedupCommitChecks.exercise(work);
             exerciseLiveCopy(work);
+            exerciseVerifiedCapture(work);
         } finally {
             try (var paths = Files.walk(work)) {
                 for (var path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
@@ -62,7 +63,8 @@ public final class StaticRoundTrip {
         var repo = Files.createDirectory(work.resolve("ignore-repository"));
         Files.writeString(config.resolve("save.gitignore"), "*.log\n!keep.log\n!forced.tmp\ncache/\n!cache/keep\ndatapacks/\n");
         Files.writeString(world.resolve("forced.tmp"), "excluded by mod");
-        Files.writeString(world.resolve("omit.log"), "excluded by world rules");
+        int ignoredBytes = 2 * 1024 * 1024;
+        Files.write(world.resolve("omit.log"), new byte[ignoredBytes]);
         Files.writeString(world.resolve("keep.log"), "included by world exception");
         Files.createDirectory(world.resolve("cache"));
         Files.writeString(world.resolve("cache/keep"), "excluded with its parent");
@@ -84,14 +86,26 @@ public final class StaticRoundTrip {
                 throw new IOException(failure);
             }
             var point = new Snapshot(UUID.randomUUID(), Instant.now(), "ignore");
-            try (var repository = ZstdRepository.open(repo)) {
-                var view = StagedDirectoryView.copy(source, stages,
-                        new StagedDirectoryView.CopyBudget(1L << 20, 100, 16), () -> {});
+            var mode = container ? ZstdMode.ModeSpec.FULL : ZstdMode.ModeSpec.CDC;
+            try (var repository = ZstdRepository.open(repo, ignored -> {}, new ZstdRepository.Compression(3, 1),
+                    mode, null, ZstdMode.PolicySet.DEFAULT)) {
+                var view = captureForBackup(source, stages, new StagedDirectoryView.CopyBudget(4L << 20, 100, 16));
+                long capturedBytes = view.totalBytes();
                 var notices = new java.util.ArrayList<String>();
-                engine.backup(view, repository, point, UUID.randomUUID(), LIMITS,
-                        () -> {}, () -> {}, ignored -> {}, 0, rules, notices::addAll);
-                require(engine.verify(repository, point.id(), LIMITS).entries() == (container ? 10 : 7),
-                        "exclusions changed the expected snapshot entries");
+                var progress = new java.util.ArrayList<Long>();
+                var totals = new java.util.ArrayList<Long>();
+                engine.backupWithProgress(view, repository, point, UUID.randomUUID(), LIMITS,
+                        () -> {}, () -> {}, (bytes, total) -> {
+                            progress.add(bytes);
+                            totals.add(total.orElseThrow());
+                        }, 0, rules, notices::addAll);
+                var verified = engine.verify(repository, point.id(), LIMITS);
+                require(verified.entries() == (container ? 10 : 7), "exclusions changed the expected snapshot entries");
+                require(progress.size() >= 2 && progress.get(0) == 0 && progress.get(progress.size() - 1) == verified.bytes(),
+                        "filtered logical bytes did not match completed progress");
+                require(capturedBytes - verified.bytes() >= ignoredBytes
+                        && totals.stream().allMatch(total -> total == verified.bytes()),
+                        "excluded bytes were included in the reported progress total");
                 require(notices.contains("mod fixture.mod [WORLD]: forced.tmp") &&
                                 notices.contains(".worlds/world/datapacks/local.gitignore: !keep-local.log") &&
                                 notices.stream().noneMatch(line -> line.contains("cache/local.gitignore")),
@@ -142,8 +156,7 @@ public final class StaticRoundTrip {
             var point = new Snapshot(UUID.randomUUID(), Instant.now(), "ignore-switches");
             var notices = new java.util.ArrayList<String>();
             try (var repository = ZstdRepository.open(repo)) {
-                var view = StagedDirectoryView.copy(source, stages,
-                        new StagedDirectoryView.CopyBudget(1L << 20, 100, 16), () -> {});
+                var view = captureForBackup(source, stages, new StagedDirectoryView.CopyBudget(4L << 20, 100, 16));
                 engine.backup(view, repository, point, UUID.randomUUID(), LIMITS,
                         () -> {}, () -> {}, ignored -> {}, 0, rules, notices::addAll);
                 var archive = engine.prepareRestore(repository, point.id(), LIMITS, stages);
@@ -170,7 +183,7 @@ public final class StaticRoundTrip {
         var timestamp = Files.getLastModifiedTime(file);
         var changed = new java.util.concurrent.atomic.AtomicBoolean();
         var budget = new StagedDirectoryView.CopyBudget(8L << 20, 100, 32);
-        try (var view = StagedDirectoryView.copyLive(source, stages, budget, () -> {
+        try (var view = StagedDirectoryView.copyLiveForBackup(source, stages, budget, () -> {
             if (changed.get()) return;
             try (var candidates = Files.newDirectoryStream(stages, ".barusikozako-view-*")) {
                 for (var stage : candidates) {
@@ -185,7 +198,8 @@ public final class StaticRoundTrip {
                     }
                 }
             }
-        }, (input, target, length) -> false); var session = view.openSession()) {
+        }, (input, target, length) -> false, 0, 2, 10, ignored -> true,
+                io.github.zct_studio.barusikozako.backend.Consistency.STRICT); var session = view.openSession()) {
             require(changed.get(), "live copy fixture did not modify the source");
             require(session.next() != null, "live copy did not contain the file");
             try (var content = session.openContent()) {
@@ -224,6 +238,27 @@ public final class StaticRoundTrip {
                 }
             }
         }, (input, target, length) -> false));
+        var corrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        expectFailure(() -> StagedDirectoryView.copyLive(source, stages, budget, () -> {
+            if (corrupted.get()) return;
+            try (var candidates = Files.newDirectoryStream(stages, ".barusikozako-view-*")) {
+                for (var stage : candidates) {
+                    var output = stage.resolve("region.mca");
+                    if (!Files.exists(output) || Files.size(output) != data.length) continue;
+                    // A source and its staged file can agree after changing independently of the copy.
+                    byte changedByte = (byte) (Files.readAllBytes(file)[0] ^ 1);
+                    for (var path : java.util.List.of(file, output)) {
+                        try (var channel = java.nio.channels.FileChannel.open(path, StandardOpenOption.WRITE)) {
+                            channel.write(java.nio.ByteBuffer.wrap(new byte[] { changedByte }), 0);
+                        }
+                    }
+                    Files.setLastModifiedTime(file, timestamp);
+                    corrupted.set(true);
+                }
+            }
+        }, (input, target, length) -> false, 0, 0, 0, path -> true,
+            io.github.zct_studio.barusikozako.backend.Consistency.RELAXED));
+        require(corrupted.get(), "staged corruption fixture did not reach verification");
         var writeAttempt = new java.util.concurrent.atomic.AtomicBoolean();
         expectFailure(() -> StagedDirectoryView.copyLive(source, stages, budget, () -> {}, (input, target, length) -> {
             Files.writeString(target, "partial");
@@ -235,6 +270,127 @@ public final class StaticRoundTrip {
             require(!candidates.iterator().hasNext(), "failed live copy left staging files");
         }
         System.out.println("Live copy retries changed content and cleans up after cancellation.");
+    }
+
+    private static void exerciseVerifiedCapture(Path work) throws IOException {
+        var source = Files.createDirectory(work.resolve("verified-source"));
+        var stages = Files.createDirectory(work.resolve("verified-stages"));
+        var path = source.resolve("region.mca");
+        byte[] initial = new byte[256 * 1024];
+        new Random(31).nextBytes(initial);
+        var budget = new StagedDirectoryView.CopyBudget(8L << 20, 100, 32);
+        var engine = new BackupEngine();
+        var epoch = Instant.parse("2026-01-01T00:00:00Z");
+        for (var mode : java.util.List.of(ZstdMode.ModeSpec.FULL, ZstdMode.ModeSpec.INCREMENTAL,
+                ZstdMode.ModeSpec.FIXED_CHUNKS, ZstdMode.ModeSpec.CDC, ZstdMode.ModeSpec.INCREMENTAL_CDC)) {
+            var root = Files.createDirectory(work.resolve("verified-" + mode.layout()));
+            Files.write(path, initial);
+            Files.write(source.resolve("empty"), new byte[0]);
+            try (var repository = ZstdRepository.open(root, ignored -> {}, new ZstdRepository.Compression(3, 1),
+                    mode, null, ZstdMode.PolicySet.DEFAULT)) {
+                for (int generation = 0; generation < 3; generation++) {
+                    if (generation == 2) {
+                        byte[] changed = initial.clone();
+                        changed[13] ^= 1;
+                        Files.write(path, changed);
+                    }
+                    var snapshot = new Snapshot(UUID.randomUUID(), epoch.plusSeconds(generation), "verified");
+                    engine.backup(captureForBackup(source, stages, budget), repository, snapshot,
+                        UUID.randomUUID(), LIMITS);
+                    require(engine.verify(repository, snapshot.id(), LIMITS).bytes() == initial.length,
+                        "verified capture did not round trip: " + mode);
+                }
+
+                for (boolean corruptSize : new boolean[] {false, true}) {
+                    try (var view = captureForBackup(source, stages, budget)) {
+                        Path staged;
+                        try (var entries = Files.list(stages)) {
+                            staged = entries.findFirst().orElseThrow().resolve("region.mca");
+                        }
+                        if (corruptSize) {
+                            Files.write(staged, new byte[] { 1 }, StandardOpenOption.APPEND);
+                        } else {
+                            byte[] bad = Files.readAllBytes(staged);
+                            bad[13] ^= 1;
+                            Files.write(staged, bad);
+                        }
+                        var snapshot = new Snapshot(UUID.randomUUID(), epoch.plusSeconds(3), "verified");
+                        expectFailure(() -> engine.backup(view, repository, snapshot, UUID.randomUUID(), LIMITS));
+                        expectFailure(() -> engine.verify(repository, snapshot.id(), LIMITS));
+                    }
+                }
+            }
+        }
+
+        // Excluded files still require independent verification before publication.
+        var config = Files.createDirectory(work.resolve("verified-exclusion-config"));
+        Files.writeString(config.resolve("world.gitignore"), "region.mca\n");
+        var rules = BackupExclusions.load(config, source, false);
+        var excluded = new Snapshot(UUID.randomUUID(), epoch, "excluded");
+        try (var repository = ZstdRepository.open(Files.createDirectory(work.resolve("verified-excluded")));
+             var view = captureForBackup(source, stages, budget)) {
+            try (var entries = Files.list(stages)) {
+                var file = entries.findFirst().orElseThrow().resolve("region.mca");
+                Files.write(file, initial);
+            }
+            expectFailure(() -> engine.backup(view, repository, excluded, UUID.randomUUID(), LIMITS,
+                () -> {}, () -> {}, ignored -> {}, 0, rules, ignored -> {}));
+            expectFailure(() -> engine.verify(repository, excluded.id(), LIMITS));
+        }
+
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        var inheritWithoutRead = new java.util.concurrent.atomic.AtomicBoolean();
+        var generic = new io.github.zct_studio.barusikozako.backend.Repository() {
+            @Override public Writer prepare(Snapshot snapshot, UUID operation) {
+                return new Writer() {
+                    @Override public void add(io.github.zct_studio.barusikozako.backend.Entry entry, InputStream in)
+                            throws IOException {
+                        // A legacy backend can consume exactly the declared length without probing EOF.
+                        if (!inheritWithoutRead.get())
+                            require(in.readNBytes((int) entry.size()).length == entry.size(), "legacy backend short read");
+                    }
+                    @Override public void commit() { writes.incrementAndGet(); }
+                    @Override public void close() {}
+                };
+            }
+            @Override public Reader read(UUID snapshot, long budget) { throw new UnsupportedOperationException(); }
+            @Override public void close() {}
+        };
+        var snapshot = new Snapshot(UUID.randomUUID(), epoch, "legacy-backend");
+        engine.backup(captureForBackup(source, stages, budget), generic, snapshot, UUID.randomUUID(), LIMITS);
+        require(writes.get() == 1, "legacy backend did not commit the verified input");
+        inheritWithoutRead.set(true);
+        engine.backup(captureForBackup(source, stages, budget), generic, snapshot, UUID.randomUUID(), LIMITS);
+        require(writes.get() == 2, "legacy backend did not commit after independent staged verification");
+
+        try (var view = captureForBackup(source, stages, budget)) {
+            Path staged;
+            try (var entries = Files.list(stages)) {
+                staged = entries.findFirst().orElseThrow().resolve("region.mca");
+            }
+            // Keep content length and mtime, and modify on a separate thread after capture.
+            var time = Files.getLastModifiedTime(staged);
+            try {
+                java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    try {
+                        Files.write(staged, initial);
+                        Files.setLastModifiedTime(staged, time);
+                    } catch (IOException failure) {
+                        throw new java.io.UncheckedIOException(failure);
+                    }
+                }).join();
+            } catch (java.util.concurrent.CompletionException failure) {
+                throw new IOException("could not inject staged corruption", failure);
+            }
+            expectFailure(() -> engine.backup(view, generic, snapshot, UUID.randomUUID(), LIMITS));
+        }
+        require(writes.get() == 2, "legacy backend committed invalid content");
+    }
+
+    private static StagedDirectoryView captureForBackup(Path source, Path stages, StagedDirectoryView.CopyBudget budget)
+            throws IOException {
+        return StagedDirectoryView.copyLiveForBackup(source, stages, budget, () -> {}, (file, output, size) -> false,
+            0, 0, 0, path -> true, io.github.zct_studio.barusikozako.backend.Consistency.STRICT);
     }
 
     private static void crashDelta(String[] args) throws IOException {
@@ -473,7 +629,7 @@ public final class StaticRoundTrip {
             engine.backup(StagedDirectoryView.copy(source, staging, budget, () -> {}), repository, full, UUID.randomUUID(), LIMITS);
         }
         try (var repository = ZstdRepository.open(repositoryPath, ignored -> {}, compression, mode)) {
-            engine.backup(StagedDirectoryView.copy(source, staging, budget, () -> {}), repository, first, UUID.randomUUID(), LIMITS);
+            engine.backup(captureForBackup(source, staging, budget), repository, first, UUID.randomUUID(), LIMITS);
             require(blocks(repositoryPath).size() == 4, "equal files did not reuse their four chunks");
             byte[] changed = original.clone();
             changed[100] ^= 1;

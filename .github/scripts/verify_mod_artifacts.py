@@ -52,11 +52,13 @@ def verify(job, directory):
     game = job["game"]
     java = 17 if game.startswith("1.20.") else 21 if game.startswith("1.21.") else 25
     paths = {asset["component"]: asset["paths"] for asset in job["assets"]}
+    if not paths:
+        raise ValueError(f"No assets planned for {job['target']}")
     for names in paths.values():
         for name in names:
             with ZipFile(directory / name) as archive:
                 verify_bytecode(archive, name, java)
-    for name in paths["mod"]:
+    for name in paths.get("mod", ()):
         with ZipFile(directory / name) as archive:
             classes = set(archive.namelist())
             for loader in loaders:
@@ -69,7 +71,7 @@ def verify(job, directory):
             if BASE + "runtime/BackupService.class" not in classes or any(
                     path.startswith(BASE + "api/") and path.endswith(".class") for path in classes):
                 raise ValueError(f"{name} must contain the internal service without public API classes")
-    for name in paths["api"]:
+    for name in paths.get("api", ()):
         with ZipFile(directory / name) as archive:
             classes = set(archive.namelist())
             for loader in loaders:
@@ -88,8 +90,7 @@ def main():
     args = parser.parse_args()
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     job = next(job for job in plan["build_jobs"] if job["target"] == args.target)
-    if job["loader"] != "agent":
-        verify(job, args.artifacts)
+    verify(job, args.artifacts)
 
 
 if __name__ == "__main__":

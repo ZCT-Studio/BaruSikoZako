@@ -8,7 +8,6 @@ plugins {
 dependencies {
     api(project(":engine:core"))
     api(project(":backends:zstd"))
-    implementation(project(":backends:compression-zstd"))
     implementation(libs.zstd.jni)
     implementation(libs.commons.compress) {
         // codec 零引用，排除以缩减体积；lang3 保留完整实现（运行时由模组 jar 嵌套包提供）。

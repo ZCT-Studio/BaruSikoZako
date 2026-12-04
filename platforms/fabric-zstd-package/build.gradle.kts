@@ -34,10 +34,8 @@ java { toolchain.languageVersion.set(JavaLanguageVersion.of(25)) }
 dependencies {
     minecraft("com.mojang:minecraft:$minecraftVersion")
     implementation("net.fabricmc:fabric-loader:${libs.versions.fabric.loader.get()}")
-    for (module in listOf(":backends:zstd", ":backends:compression-zstd")) {
-        implementation(project(module))
-        include(project(module))
-    }
+    implementation(project(":backends:zstd"))
+    include(project(":backends:zstd"))
     for (dependency in listOf(libs.zstd.jni, libs.commons.compress, libs.commons.lang3, libs.jackson.core)) include(dependency)
     // codec 不再 include：在 zip/tar 链路中零引用。
     for (dependency in listOf("commons-io:commons-io:2.20.0")) include(dependency)
@@ -66,7 +64,7 @@ tasks.processResources {
 val collectNotices = tasks.register<CollectNotices>("collectNotices") {
     packagedLibraries.from(tasks.named("processIncludeJars").map { it.outputs.files })
     manualNotices.set(rootProject.layout.projectDirectory.dir("platforms/fabric/third-party"))
-    projectJars.set(setOf("backend-zstd-${project.extra["zstdVersion"]}.jar", "compression-zstd-${project.extra["zstdVersion"]}.jar"))
+    projectJars.set(setOf("backend-zstd-${project.extra["zstdVersion"]}.jar"))
     strict.set(providers.provider {
         providers.gradleProperty("releaseAlpha").orNull == "true" ||
             providers.gradleProperty("strictReleaseNotices").orNull == "true"

@@ -1,5 +1,5 @@
 name: Bug Report / 缺陷反馈
-description: Report a bug in BaruSikoZako (mod, standalone GUI/CLI, or JavaAgent). / 报告本体模组、独立工作站（GUI/CLI）或 JavaAgent 中的缺陷。
+description: Report a bug in BaruSikoZako (mod or standalone GUI/CLI). / 报告本体模组或独立工作站（GUI/CLI）的缺陷。
 title: "[Bug]: "
 type: "Bug"
 body:
@@ -20,7 +20,6 @@ body:
         - NeoForge
         - Standalone GUI (java -jar / double-click)
         - Standalone CLI
-        - JavaAgent (Paper / Bukkit / Vanilla)
         - Other
     validations:
       required: true

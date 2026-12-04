@@ -26,7 +26,7 @@ MERGE_LOADERS = ("fabric", "forge", "neoforge")
 FML_LOADERS = ("forge", "neoforge")
 IDS = {"mod": "barusikozako", "api": "barusikozako_api"}
 TAG_PREFIXES = {"mod": "MOD", "api": "API"}
-BUILDERS = {"fabric", "quilt", "forge", "neoforge", "agent"}
+BUILDERS = {"fabric", "quilt", "forge", "neoforge"}
 SEMVER = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 SECTION = re.compile(r"^## \[([^\]]+)\].*$", re.MULTILINE)
 
@@ -143,7 +143,7 @@ def unreleased_changelog(notes_map):
 
 
 def asset_names(component, version, target):
-    folder = "api" if component == "api" else "agent" if target.startswith("agent") else "mod"
+    folder = "api" if component == "api" else "mod"
     return [f"{folder}/{IDS[component]}-v{version}+{target}.jar"]
 
 
@@ -324,11 +324,9 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
         loader = members[0][1]
         for entry_platforms, _ in members:
             platforms.extend(entry_platforms)
-        is_agent = platforms[0] == "agent"
-        if not is_agent:
-            release_jobs.append(job(game, platforms, versions, emitted, False, require_notes=True, loader=loader))
+        release_jobs.append(job(game, platforms, versions, emitted, False, require_notes=True, loader=loader))
         # 即使仅发布一个组件，验收也需要当前的配套 JAR
-        build = job(game, platforms, versions, components, is_agent, loader=loader)
+        build = job(game, platforms, versions, components, False, loader=loader)
         if build["assets"]:
             build_jobs[build["target"]] = build
 

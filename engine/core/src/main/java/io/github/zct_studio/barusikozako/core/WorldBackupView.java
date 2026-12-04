@@ -4,6 +4,7 @@
 package io.github.zct_studio.barusikozako.core;
 
 import io.github.zct_studio.barusikozako.backend.Entry;
+import io.github.zct_studio.barusikozako.backend.internal.VerifiedContent;
 import io.github.zct_studio.barusikozako.internal.gitignore.GitIgnoreRules;
 import io.github.zct_studio.barusikozako.internal.gitignore.GitIgnoreRules.Match;
 import io.github.zct_studio.barusikozako.platform.ReadView;
@@ -67,6 +68,11 @@ final class WorldBackupView implements ReadView {
                 byte[] content;
                 try (var in = session.openContent()) {
                     content = in.readNBytes(Math.min(1024 * 1024, RULE_BYTES - bytes) + 1);
+                    if (in instanceof VerifiedContent verified) {
+                        var buffer = new byte[64 * 1024];
+                        while (verified.read(buffer) != -1) checkpoint.check();
+                        verified.verifiedSha256();
+                    }
                 }
                 if (content.length > RULE_BYTES - bytes) throw new IOException("World rule scan exceeds the local rule budget");
                 bytes += content.length;

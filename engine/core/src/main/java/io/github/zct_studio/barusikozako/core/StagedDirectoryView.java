@@ -5,6 +5,7 @@ package io.github.zct_studio.barusikozako.core;
 
 import io.github.zct_studio.barusikozako.backend.Consistency;
 import io.github.zct_studio.barusikozako.platform.ReadView;
+import io.github.zct_studio.barusikozako.backend.internal.VerifiedContent;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -24,35 +25,46 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /** 持有私有稳定副本，平台必须在调用复制前隔离源数据 */
 public final class StagedDirectoryView implements ReadView {
     private static final int COPY_BUFFER_BYTES = 1024 * 1024;
+    private static final int MAX_DEFERRED_FILES = 16_384;
     private static final String PREFIX = ".barusikozako-view-";
     private static final Pattern ABANDONED_NAME = Pattern.compile("\\.barusikozako-view-([0-9]{1,20}|" +
         "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})");
     private final Path root;
     private final List<String> tolerated;
     private final long totalBytes;
+    private record CapturedDigest(long length, byte[] bytes) {}
+    private final Map<Path, CapturedDigest> captured;
+    private final Set<Path> unverified = ConcurrentHashMap.newKeySet();
     private int sessions;
     private boolean closed;
 
     private StagedDirectoryView(Path root) {
-        this(root, List.of(), -1);
+        this(root, List.of(), -1, Map.of());
     }
 
     private StagedDirectoryView(Path root, List<String> tolerated) {
-        this(root, tolerated, -1);
+        this(root, tolerated, -1, Map.of());
     }
 
-    private StagedDirectoryView(Path root, List<String> tolerated, long totalBytes) {
+    private StagedDirectoryView(Path root, List<String> tolerated, long totalBytes,
+                                Map<Path, CapturedDigest> captured) {
         this.root = root;
         this.tolerated = List.copyOf(tolerated);
         this.totalBytes = totalBytes;
+        this.captured = Map.copyOf(captured);
+        unverified.addAll(captured.keySet());
     }
 
     /** 宽松捕获中被接受的时间点差异文件；严格捕获始终为空 */
@@ -128,6 +140,19 @@ public final class StagedDirectoryView implements ReadView {
             java.util.Objects.requireNonNull(consistency));
     }
 
+    /** Internal capture path for a view consumed by BackupEngine before commit. */
+    public static StagedDirectoryView copyLiveForBackup(Path source, Path destinationParent, CopyBudget budget,
+                                                       BackupEngine.Checkpoint checkpoint, FileClone cloner,
+                                                       long readBytesPerSecond, int retries, int retryDelayMillis,
+                                                       java.util.function.Predicate<Path> includeFile,
+                                                       Consistency consistency) throws IOException {
+        if (retries < 0 || retries > 20 || retryDelayMillis < 0 || retryDelayMillis > 1000)
+            throw new IllegalArgumentException("Invalid live copy retry policy");
+        return copy(source, destinationParent, budget, checkpoint, cloner, true, readBytesPerSecond,
+            retries, retryDelayMillis, java.util.Objects.requireNonNull(includeFile),
+            java.util.Objects.requireNonNull(consistency), consistency == Consistency.STRICT);
+    }
+
     private static StagedDirectoryView copy(Path source, Path destinationParent, CopyBudget budget,
                                             BackupEngine.Checkpoint checkpoint, FileClone cloner, boolean live,
                                             long readBytesPerSecond, int retries, int retryDelayMillis,
@@ -142,6 +167,15 @@ public final class StagedDirectoryView implements ReadView {
                                             long readBytesPerSecond, int retries, int retryDelayMillis,
                                             java.util.function.Predicate<Path> includeFile, Consistency consistency)
         throws IOException {
+        return copy(source, destinationParent, budget, checkpoint, cloner, live, readBytesPerSecond, retries,
+            retryDelayMillis, includeFile, consistency, false);
+    }
+
+    private static StagedDirectoryView copy(Path source, Path destinationParent, CopyBudget budget,
+                                            BackupEngine.Checkpoint checkpoint, FileClone cloner, boolean live,
+                                            long readBytesPerSecond, int retries, int retryDelayMillis,
+                                            java.util.function.Predicate<Path> includeFile, Consistency consistency,
+                                            boolean deferVerification) throws IOException {
         var pacing = new BackupEngine.ReadPacing(readBytesPerSecond);
         Path sourceRoot = source.toRealPath();
         Path destination = destinationParent.toRealPath();
@@ -150,6 +184,7 @@ public final class StagedDirectoryView implements ReadView {
         checkpoint.check();
         Path stage = Files.createTempDirectory(destination, PREFIX);
         var tolerated = new ArrayList<String>();
+        var captured = new HashMap<Path, CapturedDigest>();
         try {
             var walker = new SimpleFileVisitor<Path>() {
                 private ByteBuffer copyBuffer;
@@ -219,6 +254,7 @@ public final class StagedDirectoryView implements ReadView {
                         LinkOption.NOFOLLOW_LINKS);
                     if (!initial.isRegularFile()) throw new SourceChanged("File type changed: " + relative);
                     long length;
+                    MessageDigest copied = null;
                     try (var channel = FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
                         // 在 Windows 上，目录遍历可能携带枚举中的缓存属性
                         // 检查用于所有读取的同一打开句柄的大小
@@ -233,19 +269,40 @@ public final class StagedDirectoryView implements ReadView {
                                 throw new IOException("Invalid cloned file: " + relative);
                         } else {
                             checkpoint.check();
-                            copyPayload(channel, output, length, relative);
+                            if (live) copied = sha256();
+                            copyPayload(channel, output, length, relative, copied);
                         }
-                        if (channel.size() != length)
+                        if (channel.size() != length) {
+                            verifyStagedCopy(output, length, copied);
                             throw new SourceChanged("File changed size during capture: " + relative, true);
+                        }
                     }
+                    // Bound retained metadata. Clones and files beyond the cap are checked eagerly.
+                    boolean defer = deferVerification && copied != null && captured.size() < MAX_DEFERRED_FILES;
+                    byte[] copiedDigest = defer ? copied.digest() : verifyStagedCopy(output, length, copied);
                     var actual = unchanged(relative, initial, length);
                     if (live) {
-                        if (!MessageDigest.isEqual(hash(file, length), hash(output, length)))
+                        byte[] sourceDigest = hash(file, length);
+                        byte[] stagedDigest = copiedDigest == null ? hash(output, length) : copiedDigest;
+                        if (!MessageDigest.isEqual(sourceDigest, stagedDigest))
                             throw new SourceChanged("File contents changed during capture: " + relative, true);
                         actual = unchanged(relative, initial, length);
                     }
                     Files.setLastModifiedTime(output, actual.lastModifiedTime());
+                    if (defer) captured.put(output, new CapturedDigest(length, copiedDigest));
                     bytes += length;
+                }
+
+                private byte[] verifyStagedCopy(Path output, long length, MessageDigest copied) throws IOException {
+                    if (copied == null) return null;
+                    byte[] expected = copied.digest();
+                    try {
+                        if (!MessageDigest.isEqual(expected, hash(output, length)))
+                            throw new IOException("Staged copy differs from bytes read during capture: " + output);
+                    } catch (SourceChanged invalidStage) {
+                        throw new IOException("Staged copy changed during verification: " + output, invalidStage);
+                    }
+                    return expected;
                 }
 
                 private BasicFileAttributes unchanged(Path relative, BasicFileAttributes initial, long length)
@@ -287,7 +344,8 @@ public final class StagedDirectoryView implements ReadView {
                     }
                 }
 
-                private void copyPayload(FileChannel channel, Path output, long expected, Path relative) throws IOException {
+                private void copyPayload(FileChannel channel, Path output, long expected, Path relative,
+                                         MessageDigest digest) throws IOException {
                     if (copyBuffer == null) copyBuffer = ByteBuffer.allocateDirect(COPY_BUFFER_BYTES);
                     try (var target = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                         for (;;) {
@@ -299,6 +357,10 @@ public final class StagedDirectoryView implements ReadView {
                             if (read > 0) pacing.consumed(read);
                             if (read > expected) throw new SourceChanged("File grew during capture: " + relative);
                             copyBuffer.flip();
+                            if (digest != null) {
+                                digest.update(copyBuffer);
+                                copyBuffer.rewind();
+                            }
                             while (copyBuffer.hasRemaining()) {
                                 checkpoint.check();
                                 target.write(copyBuffer);
@@ -322,7 +384,7 @@ public final class StagedDirectoryView implements ReadView {
             };
             Files.walkFileTree(sourceRoot, walker);
             checkpoint.check();
-            return new StagedDirectoryView(stage, tolerated, walker.bytes);
+            return new StagedDirectoryView(stage, tolerated, walker.bytes, captured);
         } catch (IOException | RuntimeException failure) {
             try {
                 BackupEngine.deleteStage(stage);
@@ -393,6 +455,28 @@ public final class StagedDirectoryView implements ReadView {
         closed = true;
     }
 
+    private InputStream openStaged(Path path) throws IOException {
+        var digest = captured.get(path);
+        var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS);
+        return digest == null ? input : new VerifiedContent(input, digest.length(), digest.bytes(),
+            () -> unverified.remove(path));
+    }
+
+    void verifyUnconsumed(BackupEngine.Checkpoint checkpoint, BackupEngine.ReadPacing pacing) throws IOException {
+        if (unverified.isEmpty()) return;
+        var buffer = new byte[64 * 1024];
+        for (var path : List.copyOf(unverified)) {
+            try (var input = openStaged(path)) {
+                for (;;) {
+                    pacing.beforeRead(checkpoint);
+                    int count = input.read(buffer, 0, pacing.requestSize(buffer.length));
+                    if (count == -1) break;
+                    pacing.consumed(count);
+                }
+            }
+        }
+    }
+
     private final class ViewSession implements Session {
         private final Stream<Path> paths;
         private final Iterator<Path> entries;
@@ -430,7 +514,7 @@ public final class StagedDirectoryView implements ReadView {
         @Override
         public InputStream openContent() throws IOException {
             if (sessionClosed || !currentFile) throw new IOException("no staged file selected");
-            return Files.newInputStream(current, LinkOption.NOFOLLOW_LINKS);
+            return openStaged(current);
         }
 
         @Override

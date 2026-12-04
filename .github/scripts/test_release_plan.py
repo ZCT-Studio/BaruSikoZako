@@ -713,7 +713,7 @@ class TestPublishRelease(unittest.TestCase):
         self.assertEqual(publish_release.storefront_loaders(self.FML), ["forge", "neoforge"])
 
     def test_storefront_loaders_reject_invalid_merged_selection(self):
-        for platforms in ([], ["fabric"], ["fabric", "bukkit"]):
+        for platforms in ([], ["fabric"], ["fabric", "unsupported-loader"]):
             with self.subTest(platforms=platforms), self.assertRaises(ValueError):
                 publish_release.storefront_loaders(dict(self.MERGED, platforms=platforms))
 

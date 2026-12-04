@@ -247,16 +247,12 @@ fun resolveVersion(component: String, loader: String?, game: String?): String {
 
 
 include(":api:common", ":api:host")
-include(":backends:spi", ":backends:compression-zstd", ":backends:zstd")
+include(":backends:spi", ":backends:zstd")
 include(":engine:core")
 include(":engine:gitignore")
 include(":engine:mod-runtime")
 include(":platforms:spi")
 include(":platforms:standalone")
-
-if ((property("javaAgent") ?: local("javaAgent"))?.toBoolean() == true) {
-    include(":platforms:javaagent")
-}
 
 fun includeVersioned(game: String, loader: String, script: String) {
     val node = directoryOf(game)

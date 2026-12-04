@@ -163,7 +163,6 @@ subprojects {
     }
     
     fun loaderFor(path: String): String? = when {
-        path.startsWith(":platforms:javaagent") -> "agent"
         path.endsWith(":fabric") || path.contains(":fabric-") -> distributionLoader
         path.endsWith(":forge") -> "forge"
         path.endsWith(":neoforge") -> "neoforge"
@@ -171,7 +170,6 @@ subprojects {
     }
     
     fun gameFor(path: String): String? = when {
-        path.startsWith(":platforms:javaagent") -> property("agentGameVersion") ?: local("agentGameVersion") ?: selectedGames.firstOrNull() ?: "26.3"
         else -> path.split(':').firstOrNull { it.startsWith("mc") && it.length > 2 }
             ?.removePrefix("mc")?.replace('_', '.')
     }

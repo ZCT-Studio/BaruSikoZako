@@ -488,8 +488,7 @@ def main():
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     if not plan.get("should_release", False):
         raise ValueError("Release not triggered: version unchanged or [no-release] flag present")
-    all_entries = [entry for entry in assets(plan, args.artifacts, skip_missing=args.dry_run)
-                   if entry[0]["loader"] != "agent"]
+    all_entries = list(assets(plan, args.artifacts, skip_missing=args.dry_run))
     if not all_entries:
         raise ValueError("No release assets")
     # SNAPSHOT 版本不发布到第三方平台（Modrinth / CurseForge）

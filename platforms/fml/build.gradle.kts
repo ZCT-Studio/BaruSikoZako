@@ -46,7 +46,7 @@ val synchronousSavedData = forgeSrg || minecraft == "1.21.1"
 val isolateBackendCommons = rootProject.hasProperty("mergeJars") || synchronousSavedData || targetLoader == "forge"
 val buildTargets = MinecraftSourcesPlugin.load(project)
 val ownComponents = listOf(":engine:mod-runtime", ":backends:spi", ":platforms:spi", ":engine:core")
-val backendComponents = listOf(":backends:zstd", ":backends:compression-zstd")
+val backendComponents = listOf(":backends:zstd")
 val backendLibraries = configurations.create("backendLibraries") { isTransitive = false }
 val hostLibraries = configurations.create("hostLibraries") { isTransitive = false }
 val isolatedCommons = configurations.create("isolatedCommons") { isTransitive = false }

@@ -39,7 +39,6 @@ htmlcov/
 # Third-party JARs (downloaded dependencies)
 **/third-party/
 !/platforms/fabric/third-party/
-!/platforms/javaagent/third-party/
 
 # IntelliJ IDEA run configurations
 .idea/runConfigurations/

@@ -5,6 +5,28 @@ Please read [CHANGELOG.README.md](CHANGELOG.README.md)!
 
 ## [Unreleased / 未发布]
 
+## [1.5.1] - 2026-12-04
+
+### Changed / 变更
+
+- Strict online backups verify eligible physically copied files while reading them for backup, and supported Zstd modes reuse the verified whole-file SHA-256.
+<br> 严格在线备份会在读取符合条件的物理复制文件时同步校验，受支持的 Zstd 模式会复用已校验的整文件 SHA-256。
+  - [GitHub#31]
+
+### Fixed / 修复
+
+- Fixed backup progress totals and reported logical bytes to count only files included after applying ignore rules.
+<br> 修复备份进度总量和逻辑字节的统计，只计入应用排除规则后实际备份的文件。
+  - [GitHub#34]
+
+### Security / 安全
+
+- Online backup now rejects a staged file whose bytes differ from the data read during copying, including in relaxed mode.
+<br> 在线备份会拒绝内容与复制时读取的数据不一致的暂存文件，宽松模式下也会执行这项校验。
+
+[GitHub#31]: https://github.com/ZCT-Studio/BaruSikoZako/issues/31
+[GitHub#34]: https://github.com/ZCT-Studio/BaruSikoZako/issues/34
+
 ## [1.5.0] - 2026-12-03
 
 ### Added / 新增

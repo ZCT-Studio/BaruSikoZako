@@ -9,7 +9,7 @@ configurations.named(staticFixture.implementationConfigurationName) {
 
 dependencies {
     api(project(":backends:spi"))
-    implementation(project(":backends:compression-zstd"))
+    implementation(libs.zstd.jni)
     implementation(libs.commons.lang3)
     implementation(libs.commons.compress) {
         // codec 在 zip/tar 链路中零引用，排除以缩减体积。

@@ -2,7 +2,7 @@
 # Manual edits can break the build and are not advised.
 # This file is expected to be part of source control.
 # To regenerate this file, run: ./gradlew :backends:zstd:dependencies --write-locks
-com.github.luben:zstd-jni:1.5.7-28=runtimeClasspath,staticFixtureRuntimeClasspath,testRuntimeClasspath
+com.github.luben:zstd-jni:1.5.7-28=compileClasspath,runtimeClasspath,staticFixtureCompileClasspath,staticFixtureRuntimeClasspath,testCompileClasspath,testRuntimeClasspath
 commons-io:commons-io:2.20.0=compileClasspath,runtimeClasspath,staticFixtureCompileClasspath,staticFixtureRuntimeClasspath,testCompileClasspath,testRuntimeClasspath
 org.apache.commons:commons-compress:1.28.0=compileClasspath,runtimeClasspath,staticFixtureCompileClasspath,staticFixtureRuntimeClasspath,testCompileClasspath,testRuntimeClasspath
 org.apache.commons:commons-lang3:3.20.0=compileClasspath,runtimeClasspath,staticFixtureCompileClasspath,staticFixtureRuntimeClasspath,testCompileClasspath,testRuntimeClasspath
