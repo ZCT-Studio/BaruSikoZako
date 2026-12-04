@@ -501,18 +501,30 @@ class TestReleasePlan(unittest.TestCase):
         self.assertFalse(lts["should_release"])
 
     def test_storefront_skip_flags_preserve_only_the_selected_release_destinations(self):
-        for flags, expected in (("[no-modrinth]", ["curseforge"]),
-                                ("[NO-CURSEFORGE]", ["modrinth"]),
-                                ("[no-modrinth] [no-curseforge]", [])):
+        for flags, expected, expected_github in (
+            ("[no-modrinth]", ["curseforge"], True),
+            ("[NO-CURSEFORGE]", ["modrinth"], True),
+            ("[no-modrinth] [no-curseforge]", [], True),
+            ("[no-github]", ["modrinth", "curseforge"], False),
+            ("[no-modrinth] [no-curseforge] [no-github]", [], False),
+            ("[only-github]", [], True),
+            ("[ONLY-MODRINTH]", ["modrinth"], False),
+            ("[only-curseforge]", ["curseforge"], False),
+            ("[only-modrinth] [only-curseforge]", ["modrinth", "curseforge"], False),
+            ("[only-github] [only-modrinth]", ["modrinth"], True),
+            ("[only-github] [no-github]", [], False),
+        ):
             with self.subTest(flags=flags):
                 result = plan(self.sample_versions, self.sample_releases, self.sample_versions,
                               f"fix(ci): update publisher [force-release] {flags}",
                               [".github/scripts/publish_release.py"], NOTES)
+                expected_release = bool(expected) or expected_github
                 self.assertEqual(result["storefronts"], expected)
-                self.assertEqual(result["should_release"], bool(expected))
-                self.assertEqual(result["force_release"], bool(expected))
+                self.assertEqual(result["github_release"], expected_github)
+                self.assertEqual(result["should_release"], expected_release)
+                self.assertEqual(result["force_release"], expected_release)
                 self.assertTrue(result["should_build"])
-                if not expected:
+                if not expected_release:
                     self.assertEqual(result["jobs"], [])
 
     def test_force_release_and_release_all(self):
@@ -712,6 +724,112 @@ class TestPublishRelease(unittest.TestCase):
     def test_ordered_storefront_accepts_merged_jobs(self):
         entry = {"component": "mod", "version": "1.0.0", "paths": [], "notes": "", "channel": "release"}
         self.assertEqual(len(publish_release.ordered_storefront([(self.MERGED, entry, [])])), 1)
+
+
+class TestNewReleaseFlagsAndTags(unittest.TestCase):
+    def setUp(self):
+        self.versions = {
+            "mod": {"version": "1.5.0", "overrides": {}},
+            "api": {"version": "1.5.0", "overrides": {}},
+            "backend": {"zstd": {"version": "1.5.0", "overrides": {}}},
+        }
+        self.prev_versions = {
+            "mod": {"version": "1.4.0", "overrides": {}},
+            "api": {"version": "1.4.0", "overrides": {}},
+            "backend": {"zstd": {"version": "1.4.0", "overrides": {}}},
+        }
+        self.releases = {
+            "policy": {"maxShiftVersions": 5},
+            "platformGroups": {"mod_fabric": ["fabric", "quilt"]},
+            "versions": {
+                "1.20.1": {"lts": ["forge", "mod_fabric"]},
+                "26.3": {"latest": ["forge", "neoforge", "mod_fabric"]},
+            },
+        }
+        self.notes = "## [Unreleased / 未发布]\n\nSnapshot notes.\n\n## [1.5.0]\n\nStable 1.5.0.\n"
+        self.api_notes = "## [Unreleased / 未发布]\n\nAPI snapshot notes.\n\n## [1.5.0]\n\nAPI 1.5.0.\n"
+
+    def test_build_target_flag_builds_only_requested_target(self):
+        result = plan(self.versions, self.releases, self.prev_versions,
+                      "ci: check forge [build-target-forge1.20.1]", [";lists/version.json5"], self.notes)
+        self.assertEqual({job["target"] for job in result["build_jobs"]}, {"forge1.20.1"})
+        self.assertFalse(result["should_release"])
+
+    def test_release_target_flag_limits_release_and_build(self):
+        result = plan(self.versions, self.releases, self.prev_versions,
+                      "release: forge only [release-target-forge1.20.1]",
+                      [";lists/version.json5"], self.notes, api_markdown=self.api_notes)
+        self.assertEqual({job["target"] for job in result["jobs"]}, {"forge1.20.1"})
+        self.assertEqual({job["target"] for job in result["build_jobs"]}, {"forge1.20.1"})
+        self.assertTrue(result["should_release"])
+
+        fab = plan(self.versions, self.releases, self.prev_versions,
+                   "release: fabric1.20.1 [release-target-fabric1.20.1]",
+                   [";lists/version.json5"], self.notes, api_markdown=self.api_notes)
+        self.assertEqual({job["target"] for job in fab["jobs"]}, {"fabric1.20.1"})
+        self.assertEqual(fab["jobs"][0]["platforms"], ["fabric", "quilt"])
+
+    def test_no_targets_loader_flags_exclude_specified_loaders(self):
+        no_forge = plan(self.versions, self.releases, self.prev_versions,
+                        "release [no-targets-forge]", [";lists/version.json5"], self.notes, api_markdown=self.api_notes)
+        self.assertFalse(any("forge" in job["platforms"] for job in no_forge["jobs"]))
+        self.assertTrue(any("neoforge" in job["platforms"] for job in no_forge["jobs"]))
+
+        no_fml = plan(self.versions, self.releases, self.prev_versions,
+                      "release [no-targets-fml]", [";lists/version.json5"], self.notes, api_markdown=self.api_notes)
+        self.assertFalse(any(p in ("forge", "neoforge") for job in no_fml["jobs"] for p in job["platforms"]))
+        self.assertTrue(any("fabric" in job["platforms"] for job in no_fml["jobs"]))
+
+        no_fabric = plan(self.versions, self.releases, self.prev_versions,
+                         "release [no-targets-fabric]", [";lists/version.json5"], self.notes, api_markdown=self.api_notes)
+        self.assertFalse(any("fabric" in job["platforms"] for job in no_fabric["jobs"]))
+        self.assertTrue(any("forge" in job["platforms"] for job in no_fabric["jobs"]))
+
+    def test_snapshot_uses_unreleased_changelog_and_marks_prerelease(self):
+        snap_versions = {
+            "mod": {"version": "1.6.0-snapshot.1", "overrides": {}},
+            "api": {"version": "1.6.0-snapshot.1", "overrides": {}},
+            "backend": {"zstd": {"version": "1.5.0", "overrides": {}}},
+        }
+        result = plan(snap_versions, self.releases, self.versions,
+                      "chore: snapshot", [";lists/version.json5"], self.notes, api_markdown=self.api_notes)
+        self.assertTrue(result["should_release"])
+        tags = {item["component"]: item for item in result["tags"]["components"]}
+        self.assertEqual(tags["mod"]["tag"], "MOD/v1.6.0-snapshot.1")
+        self.assertTrue(tags["mod"]["prerelease"])
+        self.assertEqual(tags["mod"]["notes"], "Snapshot notes.")
+        self.assertEqual(tags["api"]["tag"], "API/v1.6.0-snapshot.1")
+        self.assertTrue(tags["api"]["prerelease"])
+        self.assertEqual(tags["api"]["notes"], "API snapshot notes.")
+        for job in result["jobs"]:
+            for asset in job["assets"]:
+                expected = "API snapshot notes." if asset["component"] == "api" else "Snapshot notes."
+                self.assertEqual(asset["notes"], expected)
+
+        with self.assertRaises(SystemExit):
+            plan(snap_versions, self.releases, self.versions,
+                 "chore: snapshot", [";lists/version.json5"], "## [1.5.0]\n\nOld.\n")
+
+    def test_independent_component_version_tags_and_time_tag(self):
+        mod_only_changed = {
+            "mod": {"version": "1.5.0", "overrides": {}},
+            "api": {"version": "1.4.0", "overrides": {}},
+            "backend": {"zstd": {"version": "1.4.0", "overrides": {}}},
+        }
+        res_mod = plan(mod_only_changed, self.releases, self.prev_versions,
+                       "feat: mod 1.5.0", [";lists/version.json5"], self.notes, api_markdown=self.api_notes)
+        self.assertTrue(res_mod["tags"]["time"])
+        self.assertEqual([c["tag"] for c in res_mod["tags"]["components"]], ["MOD/v1.5.0"])
+        self.assertFalse(res_mod["tags"]["components"][0]["prerelease"])
+
+        res_both = plan(self.versions, self.releases, self.prev_versions,
+                        "feat: both 1.5.0", [";lists/version.json5"], self.notes, api_markdown=self.api_notes)
+        self.assertEqual({c["tag"] for c in res_both["tags"]["components"]}, {"MOD/v1.5.0", "API/v1.5.0"})
+
+        res_force_same = plan(self.versions, self.releases, self.versions,
+                              "chore: rebuild [force-release]", [], self.notes, api_markdown=self.api_notes)
+        self.assertTrue(res_force_same["tags"]["time"])
+        self.assertEqual(res_force_same["tags"]["components"], [])
 
 
 if __name__ == "__main__":

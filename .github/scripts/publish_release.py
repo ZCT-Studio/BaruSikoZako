@@ -4,6 +4,7 @@
 """只发布已有发行计划中指定的文件"""
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from urllib.parse import quote
 MODRINTH = "https://api.modrinth.com/v2"
 CURSEFORGE = "https://minecraft.curseforge.com/api"
 CURSEFORGE_CORE = "https://api.curseforge.com/v1"
+GITHUB_API = "https://api.github.com"
 TYPES = {"release": "release", "rc": "beta", "beta": "beta", "alpha": "alpha", "snapshot": "alpha"}
 FIELDS = {"mod": "MOD", "api": "API"}
 MAIN_SLUG = "barusikozako"
@@ -81,10 +83,12 @@ class HttpError(RuntimeError):
                 and str(payload.get("errorMessage", "")).startswith(f"Invalid slug in project relations: '{slug}'"))
 
 
-def request(url, method="GET", *, auth, fields=None, files=(), allow_missing=False):
+def request(url, method="GET", *, auth, fields=None, files=(), headers=(), binary=None, allow_missing=False):
     args = ["curl", "--silent", "--show-error", "--max-time", "180", "--request", method,
             "--user-agent", f'{os.environ.get("GITHUB_REPOSITORY", "ZCT-Studio/BaruSikoZako")} release-ci',
             "--header", ": ".join(auth), "--write-out", "\n%{http_code}"]
+    for key, value in headers:
+        args.extend(("--header", f"{key}: {value}"))
     with tempfile.TemporaryDirectory() as temp:
         if fields:
             field, payload = fields
@@ -97,6 +101,9 @@ def request(url, method="GET", *, auth, fields=None, files=(), allow_missing=Fal
         for field, path, *name in files:
             filename = f";filename={name[0]}" if name else ""
             args.extend(("--form", f"{field}=@{path};type=application/java-archive{filename}"))
+        if binary is not None:
+            content_type, path = binary
+            args.extend(("--header", f"Content-Type: {content_type}", "--data-binary", f"@{path}"))
         raw = invoke([*args, url])
     body, code = raw.rsplit("\n", 1)
     if code == "404" and allow_missing:
@@ -104,6 +111,155 @@ def request(url, method="GET", *, auth, fields=None, files=(), allow_missing=Fal
     if not code.startswith("2"):
         raise HttpError(method, url, code, body)
     return json.loads(body) if body.strip() else {}
+
+
+def github_api_url():
+    return os.environ.get("GITHUB_API_URL", GITHUB_API).rstrip("/")
+
+
+def github_headers():
+    return (
+        ("Accept", "application/vnd.github+json"),
+        ("X-GitHub-Api-Version", "2022-11-28"),
+    )
+
+
+def github_request(url, method="GET", *, auth, payload=None, binary=None, allow_missing=False):
+    fields = ("json", payload) if payload is not None else None
+    return request(url, method, auth=auth, fields=fields, headers=github_headers(),
+                   binary=binary, allow_missing=allow_missing)
+
+
+def resolve_tag_commit(api_base, repo, ref_obj, auth):
+    obj = ref_obj["object"]
+    while obj.get("type") == "tag":
+        tag_data = github_request(f"{api_base}/repos/{repo}/git/tags/{obj['sha']}", auth=auth)
+        obj = tag_data["object"]
+    return obj["sha"]
+
+
+def ensure_git_tag(repo, tag, commit_sha, auth, *, api_base=None):
+    """创建或幂等校验 Git Tag；指向不同提交时直接报错，禁止强制覆盖。"""
+    api_base = (api_base or github_api_url()).rstrip("/")
+    full_ref = f"refs/tags/{tag}"
+    existing = github_request(f"{api_base}/repos/{repo}/git/ref/tags/{quote(tag, safe='/')}",
+                              auth=auth, allow_missing=True)
+    matched = None
+    if isinstance(existing, dict) and existing.get("ref") == full_ref:
+        matched = existing
+    elif isinstance(existing, list):
+        matched = next((item for item in existing if item.get("ref") == full_ref), None)
+    if matched is not None:
+        target_sha = resolve_tag_commit(api_base, repo, matched, auth)
+        if target_sha.lower() == commit_sha.lower():
+            print(f"Tag {tag} already points to {commit_sha}")
+            return False
+        raise ValueError(f"Tag {tag} already exists and points to {target_sha}, refusing to overwrite with {commit_sha}")
+    github_request(f"{api_base}/repos/{repo}/git/refs", "POST", auth=auth,
+                   payload={"ref": full_ref, "sha": commit_sha})
+    print(f"Created tag {tag} -> {commit_sha}")
+    return True
+
+
+def format_time_tag(commit_sha, now=None):
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    else:
+        moment = moment.astimezone(timezone.utc)
+    return f"Time/{moment.strftime('%Y%m%d-%H%M%S')}#{commit_sha[:7]}"
+
+
+def publish_github_release(repo, entry, files, commit_sha, auth, *, api_base=None):
+    """基于组件 Tag 创建或幂等更新 GitHub Release 并上传产物。"""
+    api_base = (api_base or github_api_url()).rstrip("/")
+    tag = entry["tag"]
+    component = entry["component"]
+    version = entry["version"]
+    prerelease = bool(entry["prerelease"])
+    make_latest = "false" if prerelease else "true"
+    title = f"BaruSikoZako API v{version}" if component == "api" else f"BaruSikoZako v{version}"
+    body = entry["notes"]
+    metadata = {
+        "tag_name": tag,
+        "target_commitish": commit_sha,
+        "name": title,
+        "body": body,
+        "draft": False,
+        "prerelease": prerelease,
+        "make_latest": make_latest,
+    }
+    existing = github_request(f"{api_base}/repos/{repo}/releases/tags/{quote(tag, safe='')}",
+                              auth=auth, allow_missing=True)
+    if existing is None:
+        release = github_request(f"{api_base}/repos/{repo}/releases", "POST", auth=auth, payload=metadata)
+    else:
+        patch_payload = {k: v for k, v in metadata.items() if k not in ("tag_name", "target_commitish")}
+        release = github_request(f"{api_base}/repos/{repo}/releases/{existing['id']}", "PATCH",
+                                 auth=auth, payload=patch_payload)
+
+    existing_assets = {asset["name"]: asset for asset in release.get("assets", [])}
+    upload_base = release["upload_url"].split("{", 1)[0]
+    for file in files:
+        prior = existing_assets.get(file.name)
+        if prior is not None:
+            expected_digest = "sha256:" + digest(file, "sha256")
+            if prior.get("state") == "uploaded" and (
+                prior.get("digest") == expected_digest
+                or (not prior.get("digest") and prior.get("size") == file.stat().st_size)
+            ):
+                continue
+            github_request(f"{api_base}/repos/{repo}/releases/assets/{prior['id']}", "DELETE", auth=auth)
+        upload_url = f"{upload_base}?name={quote(file.name, safe='')}"
+        github_request(upload_url, "POST", auth=auth, binary=("application/java-archive", file))
+    return release
+
+
+def publish_tags_and_github_releases(plan, all_entries, *, now=None):
+    tags_plan = plan.get("tags")
+    if not tags_plan:
+        return []
+    component_entries = tags_plan.get("components", [])
+    create_time_tag = bool(tags_plan.get("time", False))
+    if not component_entries and not create_time_tag:
+        return []
+
+    repo = env("GITHUB_REPOSITORY", r"[^/\s]+/[^/\s]+")
+    commit_sha = env("GITHUB_SHA", r"[0-9a-fA-F]{40}")
+    auth = ("Authorization", "Bearer " + env("GITHUB_TOKEN"))
+    api_base = github_api_url()
+
+    created_tags = []
+    # 先校验并创建全部组件版本 Tag，避免冲突时留下半成品状态
+    for entry in component_entries:
+        ensure_git_tag(repo, entry["tag"], commit_sha, auth, api_base=api_base)
+        created_tags.append(entry["tag"])
+
+    if create_time_tag:
+        time_tag = format_time_tag(commit_sha, now=now)
+        ensure_git_tag(repo, time_tag, commit_sha, auth, api_base=api_base)
+        created_tags.append(time_tag)
+
+    if plan.get("github_release", False) and component_entries:
+        ordered = ordered_storefront(all_entries)
+        release_order = ("api", "mod")
+        release_entries = sorted(
+            component_entries,
+            key=lambda item: release_order.index(item["component"])
+            if item["component"] in release_order else len(release_order),
+        )
+        for entry in release_entries:
+            component = entry["component"]
+            files = []
+            for _, asset_entry, asset_files in ordered:
+                if asset_entry["component"] == component:
+                    files.extend(asset_files)
+            if not files:
+                raise ValueError(f"No built artifacts found for GitHub Release {entry['tag']}")
+            print(f"Publishing GitHub Release {entry['tag']} ({len(files)} files)...")
+            publish_github_release(repo, entry, files, commit_sha, auth, api_base=api_base)
+            print(f"GitHub Release {entry['tag']}: done")
+    return created_tags
 
 
 def assets(plan, directory, skip_missing=False):
@@ -332,21 +488,38 @@ def main():
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     if not plan.get("should_release", False):
         raise ValueError("Release not triggered: version unchanged or [no-release] flag present")
-    storefront = [entry for entry in assets(plan, args.artifacts, skip_missing=args.dry_run)
-                  if entry[0]["loader"] != "agent"]
-    if not storefront:
-        raise ValueError("No Modrinth or CurseForge release assets")
-    
+    all_entries = [entry for entry in assets(plan, args.artifacts, skip_missing=args.dry_run)
+                   if entry[0]["loader"] != "agent"]
+    if not all_entries:
+        raise ValueError("No release assets")
+    # SNAPSHOT 版本不发布到第三方平台（Modrinth / CurseForge）
+    storefront = [entry for entry in all_entries if entry[1]["channel"] != "snapshot"]
+
     if args.dry_run:
-        ordered = ordered_storefront(storefront)
+        ordered = ordered_storefront(all_entries)
         print(release_notes(ordered))
         for _, _, files in ordered:
             print(*(file.name for file in files), sep="\n")
         return
-    
+
     destinations = plan.get("storefronts", ["modrinth", "curseforge"])
-    if not destinations or set(destinations) - {"modrinth", "curseforge"}:
+    if set(destinations) - {"modrinth", "curseforge"}:
         raise ValueError(f"Invalid storefronts in release plan: {destinations}")
+    has_github_or_tags = bool(plan.get("tags"))
+    if not destinations and not has_github_or_tags:
+        raise ValueError(f"Invalid storefronts in release plan: {destinations}")
+
+    # 1. 创建组件版本 Tag / 全局构建 Time Tag，并在未设置 [no-github] 时发布 GitHub Release
+    if has_github_or_tags:
+        publish_tags_and_github_releases(plan, all_entries)
+
+    # 2. 发布非 SNAPSHOT 产物至第三方平台（Modrinth / CurseForge）
+    if not destinations:
+        print("Skipping Modrinth/CurseForge: no storefront destinations selected")
+        return
+    if not storefront:
+        print("Skipping Modrinth/CurseForge: SNAPSHOT releases are not published to third-party storefronts")
+        return
 
     # 上传前核对所选平台的项目身份和凭据
     if "modrinth" in destinations:

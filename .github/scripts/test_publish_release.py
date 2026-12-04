@@ -283,5 +283,150 @@ class StorefrontTests(unittest.TestCase):
         self.assertFalse(code_changed(["README.md", "resource/README.md"]))
 
 
+class GitHubTagAndReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        self.sha = "a8c32f1" + "0" * 33
+        self.auth = ("Authorization", "Bearer ghp_test")
+
+    def test_format_time_tag_uses_utc_and_short_sha(self):
+        from datetime import datetime, timezone, timedelta
+        tz_plus8 = timezone(timedelta(hours=8))
+        moment = datetime(2026, 12, 4, 22, 1, 0, tzinfo=tz_plus8)
+        self.assertEqual(publish.format_time_tag(self.sha, now=moment), "Time/20261204-140100#a8c32f1")
+
+    @patch.object(publish, "github_request")
+    def test_ensure_git_tag_create_idempotent_and_conflict(self, gh):
+        gh.side_effect = [None, {"ref": "refs/tags/MOD/v1.5.0"}]
+        self.assertTrue(publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth))
+
+        # Idempotent retry on same commit (annotated tag peeled)
+        gh.reset_mock()
+        gh.side_effect = [
+            {"ref": "refs/tags/MOD/v1.5.0", "object": {"type": "tag", "sha": "b" * 40}},
+            {"object": {"type": "commit", "sha": self.sha}},
+        ]
+        self.assertFalse(publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth))
+
+        # Conflict on different commit must raise
+        gh.reset_mock()
+        gh.side_effect = [
+            {"ref": "refs/tags/MOD/v1.5.0", "object": {"type": "commit", "sha": "c" * 40}},
+        ]
+        with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+            publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth)
+
+    @patch.object(publish, "github_request")
+    def test_publish_github_release_prerelease_and_idempotent_assets(self, gh):
+        jar = self.dir / "barusikozako-v1.6.0-snapshot.1+fabric26.3.jar"
+        jar.write_bytes(b"snapshot jar")
+        entry = {
+            "component": "mod",
+            "version": "1.6.0-snapshot.1",
+            "tag": "MOD/v1.6.0-snapshot.1",
+            "channel": "snapshot",
+            "prerelease": True,
+            "notes": "Unreleased notes",
+        }
+        gh.side_effect = [
+            None,
+            {"id": 7, "upload_url": "https://uploads.github.com/repos/ZCT-Studio/BaruSikoZako/releases/7/assets{?name,label}",
+             "assets": []},
+            {"id": 100},
+        ]
+        publish.publish_github_release("ZCT-Studio/BaruSikoZako", entry, [jar], self.sha, self.auth)
+        create_payload = gh.call_args_list[1].kwargs["payload"]
+        self.assertTrue(create_payload["prerelease"])
+        self.assertEqual(create_payload["make_latest"], "false")
+        self.assertEqual(create_payload["tag_name"], "MOD/v1.6.0-snapshot.1")
+        self.assertEqual(gh.call_args_list[2].kwargs["binary"], ("application/java-archive", jar))
+
+        # Retry with matching sha256 asset skips upload
+        gh.reset_mock()
+        gh.side_effect = [
+            {"id": 7},
+            {"id": 7, "upload_url": "https://uploads.github.com/repos/ZCT-Studio/BaruSikoZako/releases/7/assets{?name,label}",
+             "assets": [{"id": 100, "name": jar.name, "state": "uploaded",
+                         "digest": "sha256:" + publish.digest(jar, "sha256")}]},
+        ]
+        publish.publish_github_release("ZCT-Studio/BaruSikoZako", entry, [jar], self.sha, self.auth)
+        self.assertEqual(len(gh.call_args_list), 2)
+
+    def test_snapshot_skips_third_party_storefronts_but_runs_github_tags_and_release(self):
+        target_dir = self.dir / "target-fabric26.3" / "mod"
+        target_dir.mkdir(parents=True)
+        jar = target_dir / "barusikozako-v1.6.0-snapshot.1+fabric26.3.jar"
+        jar.write_bytes(b"snapshot")
+        plan_file = self.dir / "plan.json"
+        plan_file.write_text(json.dumps({
+            "should_release": True,
+            "storefronts": ["modrinth", "curseforge"],
+            "github_release": True,
+            "tags": {
+                "time": True,
+                "components": [{
+                    "component": "mod",
+                    "version": "1.6.0-snapshot.1",
+                    "tag": "MOD/v1.6.0-snapshot.1",
+                    "channel": "snapshot",
+                    "prerelease": True,
+                    "notes": "Unreleased notes",
+                }],
+            },
+            "jobs": [{
+                "game": "26.3",
+                "loader": "fabric",
+                "platforms": ["fabric"],
+                "target": "fabric26.3",
+                "assets": [{
+                    "component": "mod",
+                    "version": "1.6.0-snapshot.1",
+                    "paths": ["mod/barusikozako-v1.6.0-snapshot.1+fabric26.3.jar"],
+                    "notes": "Unreleased notes",
+                    "channel": "snapshot",
+                }],
+            }],
+        }), encoding="utf-8")
+        with (patch("sys.argv", ["publish_release.py", "--plan", str(plan_file), "--artifacts", str(self.dir)]),
+              patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_test", "GITHUB_REPOSITORY": "ZCT-Studio/BaruSikoZako",
+                                        "GITHUB_SHA": self.sha}, clear=True),
+              patch.object(publish, "publish_tags_and_github_releases") as gh_pub,
+              patch.object(publish, "project_ids", side_effect=AssertionError("should not contact storefronts")),
+              patch.object(publish, "publish_modrinth", side_effect=AssertionError("snapshot must not hit Modrinth")),
+              patch.object(publish, "publish_curseforge", side_effect=AssertionError("snapshot must not hit CurseForge"))):
+            publish.main()
+        gh_pub.assert_called_once()
+
+    @patch.object(publish, "publish_github_release")
+    @patch.object(publish, "ensure_git_tag")
+    def test_github_releases_publish_api_before_mod(self, ensure_tag, pub_release):
+        mod_jar = self.dir / "barusikozako-v1.5.0+fabric26.3.jar"
+        api_jar = self.dir / "barusikozako_api-v1.5.0+fabric26.3.jar"
+        mod_jar.write_bytes(b"mod")
+        api_jar.write_bytes(b"api")
+        job = {"game": "26.3", "loader": "fabric", "platforms": ["fabric"], "target": "fabric26.3"}
+        all_entries = [
+            (job, {"component": "mod", "version": "1.5.0", "channel": "release", "notes": "mod"}, [mod_jar]),
+            (job, {"component": "api", "version": "1.5.0", "channel": "release", "notes": "api"}, [api_jar]),
+        ]
+        plan = {
+            "github_release": True,
+            "tags": {
+                "time": True,
+                "components": [
+                    {"component": "mod", "version": "1.5.0", "tag": "MOD/v1.5.0", "channel": "release", "prerelease": False, "notes": "mod"},
+                    {"component": "api", "version": "1.5.0", "tag": "API/v1.5.0", "channel": "release", "prerelease": False, "notes": "api"},
+                ],
+            },
+        }
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_test", "GITHUB_REPOSITORY": "ZCT-Studio/BaruSikoZako",
+                                       "GITHUB_SHA": self.sha}, clear=True):
+            publish.publish_tags_and_github_releases(plan, all_entries)
+        self.assertEqual([call.args[1]["tag"] for call in pub_release.call_args_list], ["API/v1.5.0", "MOD/v1.5.0"])
+        ensure_tag.assert_called()
+
+
 if __name__ == "__main__":
     unittest.main()

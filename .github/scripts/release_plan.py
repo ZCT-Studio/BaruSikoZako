@@ -25,9 +25,11 @@ TIER_ORDER = {"lts": 0, "nlts": 1, "shift": 2, "latest": 3}
 MERGE_LOADERS = ("fabric", "forge", "neoforge")
 FML_LOADERS = ("forge", "neoforge")
 IDS = {"mod": "barusikozako", "api": "barusikozako_api"}
+TAG_PREFIXES = {"mod": "MOD", "api": "API"}
 BUILDERS = {"fabric", "quilt", "forge", "neoforge", "agent"}
 SEMVER = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 SECTION = re.compile(r"^## \[([^\]]+)\].*$", re.MULTILINE)
+
 
 def git(*args, missing=False):
     result = subprocess.run(["git", *args], text=True, encoding="utf-8", capture_output=True)
@@ -43,6 +45,10 @@ def read_table(text):
 def channel(value):
     match = re.search(r"-(snapshot|alpha|beta|rc)", value.split("+", 1)[0], re.IGNORECASE)
     return match[1].lower() if match else "release"
+
+
+def is_prerelease(value):
+    return channel(value) in {"snapshot", "alpha", "beta", "rc"}
 
 
 def resolve_version(component, rule, platform, game):
@@ -129,6 +135,13 @@ def changelogs(markdown):
             for i, match in enumerate(sections)}
 
 
+def unreleased_changelog(notes_map):
+    for heading, body in notes_map.items():
+        if heading.split("/", 1)[0].strip().lower() == "unreleased":
+            return body.strip()
+    return ""
+
+
 def asset_names(component, version, target):
     folder = "api" if component == "api" else "agent" if target.startswith("agent") else "mod"
     return [f"{folder}/{IDS[component]}-v{version}+{target}.jar"]
@@ -136,18 +149,55 @@ def asset_names(component, version, target):
 
 def commit_flags(message):
     return {flag.lower() for flag in re.findall(
-        r"\[(force-release|force-relaese|release-all|release-temp|release-latest|build-all|build-lts|merge-jars|merge-fml-jars|no-changelog|no-release|no-build|no-modrinth|no-curseforge|no-api|no-mod)\]",
+        r"\[(force-release|force-relaese|release-all|release-temp|release-latest|build-all|build-lts|merge-jars|merge-fml-jars|no-changelog|no-release|no-build|no-modrinth|no-curseforge|no-github|only-modrinth|only-curseforge|only-github|no-api|no-mod)\]",
         message, re.IGNORECASE)}
+
+
+def release_target_flags(message):
+    return {target.lower() for target in re.findall(r"\[release-target-([a-z0-9._-]+)\]", message, re.IGNORECASE)}
+
+
+def build_target_flags(message):
+    return {target.lower() for target in re.findall(r"\[build-target-([a-z0-9._-]+)\]", message, re.IGNORECASE)}
+
+
+def excluded_loader_flags(message):
+    raw = {loader.lower() for loader in re.findall(r"\[no-targets-([a-z0-9_-]+)\]", message, re.IGNORECASE)}
+    expanded = set(raw)
+    if "fml" in raw:
+        expanded.update(FML_LOADERS)
+    return expanded
 
 
 def requests_forced_release(flags):
     return bool(flags & {"force-release", "force-relaese"})
 
 
+def resolve_notes(source_notes, component, version, *, build_only, require_notes, flags):
+    changelog_file = "CHANGELOG.API.md" if component == "api" else "CHANGELOG.md"
+    ver_channel = channel(version)
+    if ver_channel == "snapshot":
+        asset_notes = unreleased_changelog(source_notes)
+    else:
+        asset_notes = source_notes.get(version, "").strip()
+    if not build_only and not asset_notes:
+        if require_notes and "no-changelog" not in flags:
+            if ver_channel == "snapshot":
+                raise SystemExit(f"No Unreleased changelog entry for snapshot version {version} in {changelog_file}; "
+                                 "add an Unreleased section or use [no-changelog]")
+            raise SystemExit(f"No changelog entry for version {version} in {changelog_file}; "
+                             "add a section or use [no-changelog]")
+        asset_notes = "_No changelog for this release_\n\n_本次发布未找到更新日志_"
+    return asset_notes
+
+
 def plan(current, release_table, previous, message, changed, markdown="", *, api_markdown="", build_only=False,
          force_build=False, merge_games=frozenset()):
     selected = targets(release_table)
     flags = commit_flags(message)
+    release_targets = release_target_flags(message)
+    build_targets = build_target_flags(message)
+    excluded_loaders = excluded_loader_flags(message)
     # [no-api]/[no-mod] 让本次构建与发布只包含其中一个组件
     components = tuple(name for name in IDS if f"no-{name}" not in flags)
     force_release = requests_forced_release(flags)
@@ -158,12 +208,17 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
     merge_fml_build = "merge-fml-jars" in flags and not merge_build
     if not merge_build and not merge_fml_build:
         merge_games = frozenset()
-    # [build-all]/[build-lts] 只规划构建，不生成发布；[no-build] 仍然优先。
-    if (build_all or build_lts) and "no-build" not in flags:
+    # [build-all]/[build-lts] 以及单独的 [build-target-xxx] 只规划构建，不生成发布；[no-build] 仍然优先。
+    if (build_all or build_lts or (build_targets and not release_targets and not force_release)) and "no-build" not in flags:
         force_build = True
     catalog_changed = any(path in (";lists/version.json5", ";lists/release.json5") for path in changed)
-    storefronts = [name for name in ("modrinth", "curseforge") if f"no-{name}" not in flags]
-    allow_release = (bool(storefronts) and not build_only and not force_build
+    all_destinations = ("modrinth", "curseforge", "github")
+    only_destinations = {name for name in all_destinations if f"only-{name}" in flags}
+    allowed_destinations = only_destinations if only_destinations else set(all_destinations)
+    allowed_destinations = {name for name in allowed_destinations if f"no-{name}" not in flags}
+    storefronts = [name for name in ("modrinth", "curseforge") if name in allowed_destinations]
+    github_release = "github" in allowed_destinations
+    allow_release = ((bool(storefronts) or github_release) and not build_only and not force_build
                      and "no-release" not in flags and (catalog_changed or force_release))
     validate_code = force_build or code_changed(changed) or (build_only and catalog_changed)
     build_jobs = {}
@@ -183,14 +238,9 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
         assets = []
         for component in [name for name in components if name in versions]:
             version = versions[component]
-            changelog_file = "CHANGELOG.API.md" if component == "api" else "CHANGELOG.md"
             source_notes = api_notes if component == "api" else notes
-            asset_notes = source_notes.get(version, "").strip()
-            if not build_only and not asset_notes:
-                if require_notes and "no-changelog" not in flags:
-                    raise SystemExit(f"No changelog entry for version {version} in {changelog_file}; "
-                                     "add a section or use [no-changelog]")
-                asset_notes = "_No changelog for this release_\n\n_本次发布未找到更新日志_"
+            asset_notes = resolve_notes(source_notes, component, version,
+                                        build_only=build_only, require_notes=require_notes, flags=flags)
             assets.append({"component": component, "version": version,
                            "paths": asset_names(component, version, target),
                            "notes": asset_notes, "channel": channel(version)})
@@ -224,6 +274,7 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
         for game, platforms, tier in units:
             merged = len(platforms) > 1
             loader = ("fml" if merge_fml_build else "universal") if merged else platforms[0]
+            unit_target = loader + game
             versions = resolve(current, platforms[0], game)
             if merged:
                 for platform in platforms[1:]:
@@ -232,15 +283,28 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
             before = resolve(previous, platforms[0], game) if catalog_changed and previous else {}
             zstd = bundled_zstd_version(current, platforms[0], game)
             previous_zstd = bundled_zstd_version(previous, platforms[0], game) if catalog_changed and previous else None
-            requested = "no-build" not in flags and (
-                build_all or (build_lts and tier == "lts") or (merge_build and merged)
-                or (merge_fml_build and game in merge_games))
-            automatic = not build_all and not build_lts and tier == "latest"
+            if build_targets:
+                requested = "no-build" not in flags and unit_target in build_targets
+                automatic = False
+            else:
+                requested = "no-build" not in flags and (
+                    build_all or (build_lts and tier == "lts") or (merge_build and merged)
+                    or (merge_fml_build and game in merge_games))
+                automatic = (not build_all and not build_lts and not release_targets and tier == "latest")
             if requested or (automatic and
                              (validate_code or (catalog_changed and (versions != before or zstd != previous_zstd)))):
                 build = job(game, platforms, versions, components, True, loader=loader)
                 if build["assets"]:
                     build_jobs[build["target"]] = build
+            loader_excluded = loader in excluded_loaders or any(platform in excluded_loaders for platform in platforms)
+            if loader_excluded:
+                continue
+            if release_targets:
+                quilt_via_fabric = (platforms == ["quilt"] and ("fabric" + game) in release_targets
+                                    and ("quilt" + game) not in release_targets
+                                    and "fabric" not in excluded_loaders)
+                if unit_target not in release_targets and not quilt_via_fabric:
+                    continue
             bypass_tier = "release-all" in flags
             if not allow_release or (not bypass_tier and narrowed and tier not in narrowed):
                 continue
@@ -268,9 +332,37 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
         if build["assets"]:
             build_jobs[build["target"]] = build
 
+    released_components = {asset["component"] for entry in release_jobs for asset in entry["assets"]}
+    component_tags = []
+    if release_jobs:
+        for component in components:
+            if component not in released_components:
+                continue
+            current_ver = current[component]["version"]
+            if not isinstance(current_ver, str) or not SEMVER.fullmatch(current_ver):
+                raise ValueError(f"Invalid {component} version: {current_ver!r}")
+            prev_ver = previous.get(component, {}).get("version") if previous else None
+            if previous is None or prev_ver != current_ver:
+                source_notes = api_notes if component == "api" else notes
+                comp_notes = resolve_notes(source_notes, component, current_ver,
+                                           build_only=False, require_notes=True, flags=flags)
+                component_tags.append({
+                    "component": component,
+                    "version": current_ver,
+                    "tag": f"{TAG_PREFIXES[component]}/v{current_ver}",
+                    "channel": channel(current_ver),
+                    "prerelease": is_prerelease(current_ver),
+                    "notes": comp_notes,
+                })
+
     return {
         "jobs": release_jobs,
         "storefronts": storefronts,
+        "github_release": github_release,
+        "tags": {
+            "time": bool(release_jobs),
+            "components": component_tags,
+        },
         "build_jobs": list(build_jobs.values()),
         "should_build": bool(build_jobs),
         "should_release": bool(release_jobs),
@@ -348,6 +440,10 @@ def main():
                 file = "CHANGELOG.API.md" if asset["component"] == "api" else "CHANGELOG.md"
                 asset["notes"] += ("\n\n---\n\nFull changelog / 完整更新日志:\n\n"
                                    f"[{file}]({server}/{repository}/blob/{commit}/{file})\n")
+        for entry in result["tags"]["components"]:
+            file = "CHANGELOG.API.md" if entry["component"] == "api" else "CHANGELOG.md"
+            entry["notes"] += ("\n\n---\n\nFull changelog / 完整更新日志:\n\n"
+                               f"[{file}]({server}/{repository}/blob/{commit}/{file})\n")
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if output := os.environ.get("GITHUB_OUTPUT"):
         with Path(output).open("a", encoding="utf-8") as stream:
