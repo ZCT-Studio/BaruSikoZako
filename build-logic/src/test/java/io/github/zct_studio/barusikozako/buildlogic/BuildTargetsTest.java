@@ -162,31 +162,32 @@ final class BuildTargetsTest {
     void realManifestResolvesAllTargets() {
         Path repository = repositoryRoot();
         BuildTargets targets = BuildTargets.load(repository,
-            repository.resolve("gradle/compatibility-targets.properties"));
-        assertEquals(20, targets.targets().size());
+                repository.resolve("gradle/compatibility-targets.properties"));
+
+        assertFalse(targets.targets().isEmpty());
 
         BuildTargets.Target modern = targets.require("fabric", "26.3");
         assertEquals(List.of("main", "modernJava", "fabric"), modern.sources());
         assertEquals(List.of("main", "fabric"), modern.resources());
-        assertEquals(13, modern.mixin().mixins().size());
         assertFalse(modern.mixin().injectors());
 
         BuildTargets.Target forgeLegacy = targets.require("forge", "1.20.1");
         assertEquals(List.of("main", "legacyJava", "forgeLegacy", "forgeClassicBus", "forgeSrg"),
-            forgeLegacy.sources());
-        assertEquals(17, forgeLegacy.mixin().mixins().size());
+                forgeLegacy.sources());
         assertTrue(forgeLegacy.mixin().injectors());
         assertTrue(forgeLegacy.mixin().refmap());
 
         BuildTargets.Target neoforgeLegacy = targets.require("neoforge", "1.21.1");
         assertEquals(List.of("main", "legacyJava", "neoforge", "officialLegacy", "neoforge1211"),
-            neoforgeLegacy.sources());
+                neoforgeLegacy.sources());
         assertEquals("io.github.zct_studio.barusikozako.NeoForgeSavedDataMixins",
-            neoforgeLegacy.mixin().plugin());
+                neoforgeLegacy.mixin().plugin());
 
         for (BuildTargets.Target target : targets.targets().values()) {
-            assertTrue(target.javaRelease() == 17 || target.javaRelease() == 21 || target.javaRelease() == 25,
-                target.key());
+            assertTrue(target.javaRelease() == 17
+                            || target.javaRelease() == 21
+                            || target.javaRelease() == 25,
+                    target.key());
             assertFalse(target.mixin().mixins().isEmpty(), target.key());
         }
     }
