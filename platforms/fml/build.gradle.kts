@@ -42,8 +42,9 @@ val legacyMinecraft = minecraft.startsWith("1.")
 val forgeSrg = minecraft == "1.20.1"
 val runtimeJava = if (forgeSrg) 17 else if (legacyMinecraft) 21 else 25
 val synchronousSavedData = forgeSrg || minecraft == "1.21.1"
-// 合并构建要求两个 FML 后端结构一致，统一重定位 Commons；其余场景保持原有策略
-val isolateBackendCommons = rootProject.hasProperty("mergeJars") || synchronousSavedData || targetLoader == "forge"
+// NeoForge 26.4 的 FML 会验证模块描述符，裁剪后的 Commons Compress 必须先重定位并移除描述符。
+val isolateBackendCommons = rootProject.hasProperty("mergeJars") || synchronousSavedData ||
+    targetLoader == "forge" || (targetLoader == "neoforge" && minecraft == "26.4")
 val buildTargets = MinecraftSourcesPlugin.load(project)
 val ownComponents = listOf(":engine:mod-runtime", ":backends:spi", ":platforms:spi", ":engine:core")
 val backendComponents = listOf(":backends:zstd")
@@ -543,10 +544,12 @@ for ((loader, version) in versions) {
         outputs.dir(outDir)
         doLast {
             val dir = outDir.get().asFile
-            dir.mkdirs()
+            project.sync {
+                from(backendLibraries)
+                into(dir)
+            }
             backendLibraries.forEach { jar ->
                 val target = File(dir, jar.name)
-                jar.copyTo(target, overwrite = true)
                 stripIncludedJar(target)
             }
         }
