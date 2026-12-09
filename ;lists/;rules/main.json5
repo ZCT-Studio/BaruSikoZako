@@ -50,6 +50,9 @@
       Legacy12110: ["ModernHead", "PlayerStatsObservation", "ModernTail", "LegacyChunkStorageAccess"],
 
       Modern: ["ModernHead", "ModernTail"],
+      BackupCommandPermissions: [
+        "CommandSourceBackupPermissionMixin", "ServerPlayerBackupPermissionMixin", "BackupCommandPacketVisibilityMixin",
+      ],
     },
   },
 
@@ -59,6 +62,10 @@
     },
     "mc >= 26": {
       mixin: { groups: ["Modern"], injectors: false },
+    },
+
+    "mc >= 26.4": {
+      mixin: { groups: ["Modern", "BackupCommandPermissions"] },
     },
 
     "mc == 1.20.1": {
