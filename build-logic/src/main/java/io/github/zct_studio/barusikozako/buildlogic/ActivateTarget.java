@@ -49,23 +49,21 @@ public abstract class ActivateTarget extends DefaultTask {
         targets.targets().values().forEach(entry -> layers.addAll(entry.sources()));
         List<String> changed = new ArrayList<>();
         for (String layer : layers) {
-            Path directory = targets.layerDirectory(layer);
-            for (String kind : List.of("java", "resources")) {
-                Path base = directory.resolve(kind);
-                if (!Files.isDirectory(base)) continue;
-                try (Stream<Path> files = Files.walk(base)) {
-                    for (Path file : files.filter(Files::isRegularFile).toList()) {
-                        String content = Files.readString(file, StandardCharsets.UTF_8);
-                        if (!ConditionalProcessor.containsDirectives(content)) continue;
-                        String processed = ConditionalProcessor.apply(ConditionalProcessor.canonical(content), context);
-                        if (!processed.equals(content)) {
-                            Files.writeString(file, processed, StandardCharsets.UTF_8);
-                            changed.add(root.relativize(file).toString().replace('\\', '/'));
-                        }
+            Path base = targets.layerDirectory(layer).resolve("java");
+            if (!Files.isDirectory(base)) continue;
+            try (Stream<Path> files = Files.walk(base)) {
+                for (Path file : files.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().endsWith(".java")).toList()) {
+                    String content = MinecraftSourcesPlugin.read(file);
+                    if (!ConditionalProcessor.containsDirectives(content)) continue;
+                    String processed = ConditionalProcessor.apply(ConditionalProcessor.canonical(content), context);
+                    if (!processed.equals(content)) {
+                        Files.writeString(file, processed, StandardCharsets.UTF_8);
+                        changed.add(root.relativize(file).toString().replace('\\', '/'));
                     }
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
                 }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
             }
         }
         writeLocalTarget(root, target);
