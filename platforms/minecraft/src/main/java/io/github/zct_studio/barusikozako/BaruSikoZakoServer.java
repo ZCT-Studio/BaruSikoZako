@@ -20,7 +20,19 @@ import io.github.zct_studio.barusikozako.runtime.host.BackupApiHost.TimedTask;
 import io.github.zct_studio.barusikozako.runtime.host.ServerEventBus;
 import io.github.zct_studio.barusikozako.runtime.host.BoundAccess.Grant;
 import io.github.zct_studio.barusikozako.runtime.host.BoundAccess.Right;
-import com.mojang.brigadier.arguments.StringArgumentType;
+//? if mc >= 26.4
+import static net.minecraft.commands.arguments.IntegerArgument.getInteger;
+import static net.minecraft.commands.arguments.IntegerArgument.integer;
+import static net.minecraft.commands.arguments.StringArgument.getString;
+import static net.minecraft.commands.arguments.StringArgument.greedyString;
+import static net.minecraft.commands.arguments.StringArgument.word;
+//? else
+//?~ import static com.mojang.brigadier.arguments.IntegerArgumentType.getInteger;
+//?~ import static com.mojang.brigadier.arguments.IntegerArgumentType.integer;
+//?~ import static com.mojang.brigadier.arguments.StringArgumentType.getString;
+//?~ import static com.mojang.brigadier.arguments.StringArgumentType.greedyString;
+//?~ import static com.mojang.brigadier.arguments.StringArgumentType.word;
+//? end
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.suggestion.Suggestions;
 import com.mojang.brigadier.suggestion.SuggestionsBuilder;
@@ -152,18 +164,22 @@ public final class BaruSikoZakoServer {
                 : List.of(provider.keyword());
             for (var name : names) {
                 var backend = Commands.literal(name)
-                    .requires(GameCommandAccess::canManageBackupsConfigs)
+//? if mc >= 26.4
+                    .requires(GameCommandAccess.MANAGE_BACKUPS_CHECK)
+//? else
+//?~                     .requires(GameCommandAccess::canManageBackupsConfigs)
+//? end
                     .then(configCommand(provider.keyword(), provider.defaults(), provider::configure, provider::migrate));
                 if (provider.keyword().equals(BackendRegistry.ZSTD)) {
                     backend.then(Commands.literal("help").executes(observeCommand(context -> cleanHelp(context.getSource()))))
                         .then(Commands.literal("gc").executes(observeCommand(context -> runGc(context.getSource()))))
                         .then(Commands.literal("clean")
-                            .then(Commands.argument("count", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1))
+                            .then(Commands.argument("count", integer(1))
                                 .executes(observeCommand(context -> planClean(context.getSource(),
-                                    com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(context, "count")))))
-                            .then(Commands.argument("confirmation", StringArgumentType.word())
+                                    getInteger(context, "count")))))
+                            .then(Commands.argument("confirmation", word())
                                 .executes(observeCommand(context -> confirmClean(context.getSource(),
-                                    StringArgumentType.getString(context, "confirmation"))))));
+                                    getString(context, "confirmation"))))));
                 }
                 dispatcher.register(backend);
             }
@@ -290,9 +306,25 @@ public final class BaruSikoZakoServer {
         return 0;
     }
 
+    private static com.mojang.brigadier.suggestion.SuggestionProvider<CommandSourceStack> serverSuggestion(
+            java.util.function.Function<com.mojang.brigadier.suggestion.SuggestionsBuilder,
+                CompletableFuture<com.mojang.brigadier.suggestion.Suggestions>> suggest) {
+//? if mc >= 26.4
+        return net.minecraft.commands.suggestions.SuggestionProviders.serverOnly((active, context, builder) ->
+            GameCommandAccess.MANAGE_BACKUPS_CHECK.cast().test(context.getSource())
+                ? suggest.apply(builder) : builder.buildFuture());
+//? else
+//?~         return (context, builder) -> suggest.apply(builder);
+//? end
+    }
+
     private com.mojang.brigadier.Command<CommandSourceStack> observeCommand(
             com.mojang.brigadier.Command<CommandSourceStack> command) {
         return context -> {
+//? if mc >= 26.4
+            // Recheck the source before running a backup command.
+            if (!GameCommandAccess.canManageBackups(context.getSource())) return 0;
+//? end
             var running = host;
             if (running != null && running.observations().listening()) {
                 var source = context.getSource();
@@ -313,7 +345,11 @@ public final class BaruSikoZakoServer {
 
     private LiteralArgumentBuilder<CommandSourceStack> root(String name, String selected) {
         var root = Commands.literal(name)
-            .requires(GameCommandAccess::canManageBackups)
+//? if mc >= 26.4
+            .requires(GameCommandAccess.MANAGE_BACKUPS_CHECK)
+//? else
+//?~             .requires(GameCommandAccess::canManageBackups)
+//? end
             .then(Commands.literal("status").executes(observeCommand(context -> status(context.getSource()))))
             .then(Commands.literal("version").executes(observeCommand(context -> version(context.getSource()))))
             .then(Commands.literal("help").executes(observeCommand(context -> help(context.getSource()))))
@@ -328,9 +364,9 @@ public final class BaruSikoZakoServer {
             .then(Commands.literal("list")
                 .executes(observeCommand(context -> list(context.getSource(), 1)))
                 .then(Commands.literal("page").then(Commands.argument("page",
-                        com.mojang.brigadier.arguments.IntegerArgumentType.integer(1))
+                        integer(1))
                     .executes(observeCommand(context -> list(context.getSource(),
-                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(context, "page"))))))
+                        getInteger(context, "page"))))))
                 .then(Commands.literal("version")
                     .then(Commands.literal("backends")
                         .executes(observeCommand(context -> listVersionBackends(context.getSource()))))
@@ -355,17 +391,17 @@ public final class BaruSikoZakoServer {
             .then(taskCommand("task", false)
                 .executes(observeCommand(context -> listTasks(context.getSource(), 1)))
                 .then(Commands.literal("page").then(Commands.argument("page",
-                        com.mojang.brigadier.arguments.IntegerArgumentType.integer(1))
+                        integer(1))
                     .executes(observeCommand(context -> listTasks(context.getSource(),
-                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(context, "page")))))));
+                        getInteger(context, "page")))))));
         var backup = Commands.literal("backup")
             .executes(observeCommand(context -> submitBackup(context.getSource(), BackupRequest.BackupMode.CONFIGURED,
                 Optional.empty(), Optional.empty())))
             .then(Commands.literal("note")
-                .then(Commands.argument("note", com.mojang.brigadier.arguments.StringArgumentType.greedyString())
+                .then(Commands.argument("note", greedyString())
                     .executes(observeCommand(context -> submitBackup(context.getSource(), BackupRequest.BackupMode.CONFIGURED,
                         Optional.empty(),
-                        Optional.of(com.mojang.brigadier.arguments.StringArgumentType.getString(context, "note")))))));
+                        Optional.of(getString(context, "note")))))));
         for (var provider : BackendRegistry.registered().values()) {
             if (!provider.keyword().equals(selected)) continue;
             for (var command : provider.commands()) {
@@ -420,13 +456,13 @@ public final class BaruSikoZakoServer {
     private LiteralArgumentBuilder<CommandSourceStack> deleteCommand() {
         return Commands.literal("delete")
             .then(snapshotUuid(this::requestDelete))
-            .then(Commands.literal("fullname").then(Commands.argument("folder", StringArgumentType.word())
+            .then(Commands.literal("fullname").then(Commands.argument("folder", word())
                 .executes(observeCommand(context -> withSnapshotFolder(context.getSource(),
-                    StringArgumentType.getString(context, "folder"), this::requestDelete)))))
-            .then(Commands.argument("time", StringArgumentType.greedyString())
-                .suggests((context, builder) -> suggestSnapshots(builder, item -> item.createdAt().toString()))
+                    getString(context, "folder"), this::requestDelete)))))
+            .then(Commands.argument("time", greedyString())
+                .suggests(serverSuggestion(builder -> suggestSnapshots(builder, item -> item.createdAt().toString())))
                 .executes(observeCommand(context -> {
-                    var arg = StringArgumentType.getString(context, "time").strip();
+                    var arg = getString(context, "time").strip();
                     if (arg.startsWith("y-") || arg.startsWith("n-")) return confirmDelete(context.getSource(), arg);
                     return withSnapshotTime(context.getSource(), arg, this::requestDelete);
                 })));
@@ -525,22 +561,22 @@ public final class BaruSikoZakoServer {
 
     private LiteralArgumentBuilder<CommandSourceStack> rollbackCommand() {
         return Commands.literal("rollback")
-            .then(Commands.literal("fromuuid").then(Commands.argument("uuid", StringArgumentType.word())
+            .then(Commands.literal("fromuuid").then(Commands.argument("uuid", word())
                 .executes(observeCommand(context -> withId(context.getSource(),
-                    StringArgumentType.getString(context, "uuid"),
+                    getString(context, "uuid"),
                     (source, snapshot) -> executeRollback(source, snapshot, false))))
                 .then(Commands.literal("now").executes(observeCommand(context -> withId(context.getSource(),
-                    StringArgumentType.getString(context, "uuid"), this::requestImmediateRollback))))))
-            .then(Commands.literal("fullname").then(Commands.argument("folder", StringArgumentType.word())
+                    getString(context, "uuid"), this::requestImmediateRollback))))))
+            .then(Commands.literal("fullname").then(Commands.argument("folder", word())
                 .executes(observeCommand(context -> withSnapshotFolder(context.getSource(),
-                    StringArgumentType.getString(context, "folder"),
+                    getString(context, "folder"),
                     (source, snapshot) -> executeRollback(source, snapshot, false))))
                 .then(Commands.literal("now").executes(observeCommand(context -> withSnapshotFolder(context.getSource(),
-                    StringArgumentType.getString(context, "folder"), this::requestImmediateRollback))))))
-            .then(Commands.argument("time", StringArgumentType.greedyString())
-                .suggests((context, builder) -> suggestSnapshots(builder, item -> item.createdAt().toString()))
+                    getString(context, "folder"), this::requestImmediateRollback))))))
+            .then(Commands.argument("time", greedyString())
+                .suggests(serverSuggestion(builder -> suggestSnapshots(builder, item -> item.createdAt().toString())))
                 .executes(observeCommand(context -> {
-                    var arg = StringArgumentType.getString(context, "time").strip();
+                    var arg = getString(context, "time").strip();
                     if (arg.startsWith("y-") || arg.startsWith("n-")) return confirmImmediateRollback(context.getSource(), arg);
                     if (arg.endsWith(" now")) {
                         var timePart = arg.substring(0, arg.length() - 4).strip();
@@ -609,17 +645,17 @@ public final class BaruSikoZakoServer {
             String name, ToIntBiFunction<CommandSourceStack, BackupService.SnapshotInfo> action) {
         return Commands.literal(name)
             .then(snapshotUuid(action))
-            .then(Commands.literal("fullname").then(Commands.argument("folder", StringArgumentType.word())
-                .executes(observeCommand(context -> withSnapshotFolder(context.getSource(), StringArgumentType.getString(context, "folder"), action)))))
-            .then(Commands.argument("time", StringArgumentType.greedyString())
-                .suggests((context, builder) -> suggestSnapshots(builder, item -> item.createdAt().toString()))
-                .executes(observeCommand(context -> withSnapshotTime(context.getSource(), StringArgumentType.getString(context, "time"), action))));
+            .then(Commands.literal("fullname").then(Commands.argument("folder", word())
+                .executes(observeCommand(context -> withSnapshotFolder(context.getSource(), getString(context, "folder"), action)))))
+            .then(Commands.argument("time", greedyString())
+                .suggests(serverSuggestion(builder -> suggestSnapshots(builder, item -> item.createdAt().toString())))
+                .executes(observeCommand(context -> withSnapshotTime(context.getSource(), getString(context, "time"), action))));
     }
 
     private LiteralArgumentBuilder<CommandSourceStack> snapshotUuid(
             ToIntBiFunction<CommandSourceStack, BackupService.SnapshotInfo> action) {
-        return Commands.literal("fromuuid").then(Commands.argument("uuid", StringArgumentType.word())
-            .executes(observeCommand(context -> withId(context.getSource(), StringArgumentType.getString(context, "uuid"), action))));
+        return Commands.literal("fromuuid").then(Commands.argument("uuid", word())
+            .executes(observeCommand(context -> withId(context.getSource(), getString(context, "uuid"), action))));
     }
 
     private CompletableFuture<Suggestions> suggestSnapshots(
@@ -721,11 +757,11 @@ public final class BaruSikoZakoServer {
 
     private LiteralArgumentBuilder<CommandSourceStack> taskCommand(String name, boolean cancel) {
         var command = Commands.literal(name)
-            .then(Commands.literal("fromid").then(Commands.argument("id", StringArgumentType.greedyString())
-                .executes(observeCommand(context -> executeTaskCommand(context.getSource(), StringArgumentType.getString(context, "id"), cancel)))))
-            .then(Commands.argument("time", StringArgumentType.greedyString())
-                .suggests((context, builder) -> suggestTasks(builder, cancel, task -> task.submittedAt().toString()))
-                .executes(observeCommand(context -> taskByTime(context.getSource(), StringArgumentType.getString(context, "time"), cancel))));
+            .then(Commands.literal("fromid").then(Commands.argument("id", greedyString())
+                .executes(observeCommand(context -> executeTaskCommand(context.getSource(), getString(context, "id"), cancel)))))
+            .then(Commands.argument("time", greedyString())
+                .suggests(serverSuggestion(builder -> suggestTasks(builder, cancel, task -> task.submittedAt().toString())))
+                .executes(observeCommand(context -> taskByTime(context.getSource(), getString(context, "time"), cancel))));
         if (cancel) command
             .then(Commands.literal("rollback").executes(observeCommand(context -> cancelRollback(context.getSource(), false))))
             .then(Commands.literal("recovery").executes(observeCommand(context -> cancelRollback(context.getSource(), true))));
@@ -734,8 +770,8 @@ public final class BaruSikoZakoServer {
 
     private com.mojang.brigadier.builder.RequiredArgumentBuilder<CommandSourceStack, String> recoverySelector(
             boolean other, boolean clean) {
-        return Commands.argument("point", StringArgumentType.greedyString())
-            .suggests((context, builder) -> {
+        return Commands.argument("point", greedyString())
+            .suggests(serverSuggestion(builder -> {
                 var active = server;
                 if (active == null) return builder.buildFuture();
                 var world = active.getWorldPath(LevelResource.ROOT);
@@ -747,7 +783,7 @@ public final class BaruSikoZakoServer {
                     }
                     return builder.build();
                 });
-            }).executes(observeCommand(context -> recoveryCommand(context.getSource(), StringArgumentType.getString(context, "point"), other, clean)));
+            })).executes(observeCommand(context -> recoveryCommand(context.getSource(), getString(context, "point"), other, clean)));
     }
 
     private int recoveryCommand(CommandSourceStack source, String selector, boolean other, boolean clean) {
@@ -1145,16 +1181,16 @@ public final class BaruSikoZakoServer {
         LiteralArgumentBuilder<CommandSourceStack> node, String filename, Map<String, String> defaults,
         YamlSettings.Validator validator, Function<Map<String, String>, Map<String, String>> migrator) {
         return node.executes(observeCommand(context -> configPath(context.getSource(), filename)))
-            .then(Commands.literal("get").then(Commands.argument("key", StringArgumentType.word())
-                .suggests((context, builder) -> suggestConfigKeys(defaults, builder))
+            .then(Commands.literal("get").then(Commands.argument("key", word())
+                .suggests(serverSuggestion(builder -> suggestConfigKeys(defaults, builder)))
                 .executes(observeCommand(context -> configGet(context.getSource(), filename, defaults,
-                    StringArgumentType.getString(context, "key"), migrator)))))
-            .then(Commands.literal("set").then(Commands.argument("key", StringArgumentType.word())
-                .suggests((context, builder) -> suggestConfigKeys(defaults, builder))
-                .then(Commands.argument("value", StringArgumentType.greedyString()).executes(observeCommand(context -> {
+                    getString(context, "key"), migrator)))))
+            .then(Commands.literal("set").then(Commands.argument("key", word())
+                .suggests(serverSuggestion(builder -> suggestConfigKeys(defaults, builder)))
+                .then(Commands.argument("value", greedyString()).executes(observeCommand(context -> {
                     var source = context.getSource();
-                    var key = StringArgumentType.getString(context, "key");
-                    var value = StringArgumentType.getString(context, "value");
+                    var key = getString(context, "key");
+                    var value = getString(context, "value");
                     try {
                         var active = workers;
                         if (active == null) return 0;

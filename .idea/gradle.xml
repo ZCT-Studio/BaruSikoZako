@@ -27,6 +27,7 @@
             <option value="$PROJECT_DIR$/.gradle/build-targets/26.1.2" />
             <option value="$PROJECT_DIR$/.gradle/build-targets/26.2" />
             <option value="$PROJECT_DIR$/.gradle/build-targets/26.3" />
+            <option value="$PROJECT_DIR$/.gradle/build-targets/26.4" />
             <option value="$PROJECT_DIR$/api" />
             <option value="$PROJECT_DIR$/api/common" />
             <option value="$PROJECT_DIR$/api/host" />

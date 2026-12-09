@@ -54,14 +54,20 @@ abstract class WorldBackupEntryMixin {
         return barusikozako$button;
     }
 
-//? if mc >= 26
+//? if mc >= 26.4
     @Inject(method = "extractContent", at = @At("TAIL"))
-    private void barusikozako$renderButton(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
-                                          boolean hovered, float partialTick, CallbackInfo callback) {
+    private void barusikozako$renderButton(GuiGraphicsExtractor graphics, boolean hovered, CallbackInfo callback) {
         var row = (WorldSelectionList.WorldListEntry) (Object) this;
-        var button = barusikozako$positionButton(row.getContentRight(), row.getContentYMiddle());
-        button.extractRenderState(graphics, mouseX, mouseY, partialTick);
+        barusikozako$positionButton(row.getContentRight(), row.getContentYMiddle()).extractRenderState(graphics);
     }
+//? elif mc >= 26
+//?~     @Inject(method = "extractContent", at = @At("TAIL"))
+//?~     private void barusikozako$renderButton(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
+//?~                                           boolean hovered, float partialTick, CallbackInfo callback) {
+//?~         var row = (WorldSelectionList.WorldListEntry) (Object) this;
+//?~         var button = barusikozako$positionButton(row.getContentRight(), row.getContentYMiddle());
+//?~         button.extractRenderState(graphics, mouseX, mouseY, partialTick);
+//?~     }
 //? elif mc >= 1.21.9
 //?~     @Inject(method = "renderContent", at = @At("TAIL"))
 //?~     private void barusikozako$renderButton(GuiGraphics graphics, int mouseX, int mouseY,

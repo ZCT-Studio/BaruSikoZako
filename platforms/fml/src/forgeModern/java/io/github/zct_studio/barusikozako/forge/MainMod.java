@@ -30,7 +30,7 @@ public final class MainMod {
         //? if mc >= 26
         var api = ModList.getModContainerById("barusikozako_api");
         //? else
-        var api = ModList.get().getModContainerById("barusikozako_api");
+//?~         var api = ModList.get().getModContainerById("barusikozako_api");
         //? end
         if (api.isPresent()) {
             var installed = api.get().getModInfo().getVersion().toString();
@@ -42,7 +42,7 @@ public final class MainMod {
             //? if mc >= 26
             () -> ModList.getModContainerById("barusikozako_api")
             //? else
-            () -> ModList.get().getModContainerById("barusikozako_api")
+//?~             () -> ModList.get().getModContainerById("barusikozako_api")
             //? end
                 .map(container -> container.getModInfo().getVersion().toString()).orElse(null), () ->
             ModList.applyForEachModContainer(container -> {

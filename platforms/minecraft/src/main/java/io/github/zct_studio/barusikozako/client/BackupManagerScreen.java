@@ -379,7 +379,11 @@ public final class BackupManagerScreen extends Screen {
         if (restoreButton != null) restoreButton.active = hasSelection;
         if (deleteButton != null) deleteButton.active = hasSelection;
         if (cancelRollbackButton != null) {
-            cancelRollbackButton.visible = pendingRollback.isPresent();
+//? if mc >= 26.4
+            cancelRollbackButton.setVisible(pendingRollback.isPresent());
+//? else
+//?~             cancelRollbackButton.visible = pendingRollback.isPresent();
+//? end
             cancelRollbackButton.active = ready && pendingRollback.isPresent();
         }
     }
@@ -494,11 +498,19 @@ public final class BackupManagerScreen extends Screen {
 //? end
 
 //? if mc >= 26
+//? if mc >= 26.4
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
-        super.extractRenderState(graphics, mouseX, mouseY, partialTick);
-        renderContent(graphics, mouseX, mouseY);
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
+        super.extractRenderState(graphics);
+        renderContent(graphics, graphics.mouseX(), graphics.mouseY());
     }
+//? else
+//?~     @Override
+//?~     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+//?~         super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+//?~         renderContent(graphics, mouseX, mouseY);
+//?~     }
+//? end
 
     private void renderContent(GuiGraphicsExtractor g, int mouseX, int mouseY) {
         g.centeredText(font, Component.literal(trimToWidth(title.getString() + " — " + bridge.worldName(), width - 16)), width / 2, 8, 0xFFFFFFFF);
