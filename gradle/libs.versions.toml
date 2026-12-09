@@ -3,7 +3,7 @@ zstd-jni = "1.5.7-28"
 commons-compress = "1.28.0"
 commons-lang3 = "3.20.0"
 jackson-core = "3.3.0"
-loom = "1.19.4"
+loom = "1.19.7"
 fabric-loader = "0.20.1"
 
 [libraries]
