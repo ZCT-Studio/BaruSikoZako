@@ -65,6 +65,7 @@
       latest: [
         "mod_fabric",
         "neoforge",
+        "forge",
       ],
     },
   },

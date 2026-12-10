@@ -12,6 +12,16 @@ from release_plan import code_changed, read_table, targets
 
 
 class StorefrontTests(unittest.TestCase):
+    def test_assets_accept_flat_single_target_download(self):
+        name = "mod/barusikozako-v1.5.1+forge26.4.jar"
+        plan = {"jobs": [{"target": "forge26.4", "assets": [{"paths": [name]}]}]}
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            artifact = directory / name
+            artifact.parent.mkdir()
+            artifact.write_bytes(b"release fixture")
+            self.assertEqual(list(publish.assets(plan, directory))[0][2], [artifact.resolve()])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -300,7 +310,7 @@ class GitHubTagAndReleaseTests(unittest.TestCase):
     @patch.object(publish, "github_request")
     def test_ensure_git_tag_create_idempotent_and_conflict(self, gh):
         gh.side_effect = [None, {"ref": "refs/tags/MOD/v1.5.0"}]
-        self.assertTrue(publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth))
+        self.assertEqual(publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth), "MOD/v1.5.0")
 
         # Idempotent retry on same commit (annotated tag peeled)
         gh.reset_mock()
@@ -308,15 +318,22 @@ class GitHubTagAndReleaseTests(unittest.TestCase):
             {"ref": "refs/tags/MOD/v1.5.0", "object": {"type": "tag", "sha": "b" * 40}},
             {"object": {"type": "commit", "sha": self.sha}},
         ]
-        self.assertFalse(publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth))
+        self.assertEqual(publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth), "MOD/v1.5.0")
 
-        # Conflict on different commit must raise
         gh.reset_mock()
-        gh.side_effect = [
+        occupied = [
             {"ref": "refs/tags/MOD/v1.5.0", "object": {"type": "commit", "sha": "c" * 40}},
+            {"ref": "refs/tags/MOD/v1.5.0#2", "object": {"type": "commit", "sha": "d" * 40}},
         ]
-        with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
-            publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth)
+        gh.side_effect = occupied + [None, {}]
+        self.assertEqual(publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth), "MOD/v1.5.0#3")
+        self.assertTrue(gh.call_args_list[2].args[0].endswith("MOD/v1.5.0%233"))
+        self.assertEqual(gh.call_args.kwargs["payload"], {"ref": "refs/tags/MOD/v1.5.0#3", "sha": self.sha})
+
+        gh.reset_mock()
+        gh.side_effect = occupied + [{"ref": "refs/tags/MOD/v1.5.0#3", "object": {"type": "commit", "sha": self.sha}}]
+        self.assertEqual(publish.ensure_git_tag("ZCT-Studio/BaruSikoZako", "MOD/v1.5.0", self.sha, self.auth), "MOD/v1.5.0#3")
+        self.assertEqual(gh.call_count, 3)
 
     @patch.object(publish, "github_request")
     def test_publish_github_release_prerelease_and_idempotent_assets(self, gh):
@@ -402,6 +419,7 @@ class GitHubTagAndReleaseTests(unittest.TestCase):
     @patch.object(publish, "publish_github_release")
     @patch.object(publish, "ensure_git_tag")
     def test_github_releases_publish_api_before_mod(self, ensure_tag, pub_release):
+        ensure_tag.side_effect = lambda repo, tag, *args, **kwargs: f"{tag}#2" if tag.startswith("MOD/") else tag
         mod_jar = self.dir / "barusikozako-v1.5.0+fabric26.3.jar"
         api_jar = self.dir / "barusikozako_api-v1.5.0+fabric26.3.jar"
         mod_jar.write_bytes(b"mod")
@@ -424,7 +442,7 @@ class GitHubTagAndReleaseTests(unittest.TestCase):
         with patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_test", "GITHUB_REPOSITORY": "ZCT-Studio/BaruSikoZako",
                                        "GITHUB_SHA": self.sha}, clear=True):
             publish.publish_tags_and_github_releases(plan, all_entries)
-        self.assertEqual([call.args[1]["tag"] for call in pub_release.call_args_list], ["API/v1.5.0", "MOD/v1.5.0"])
+        self.assertEqual([call.args[1]["tag"] for call in pub_release.call_args_list], ["API/v1.5.0", "MOD/v1.5.0#2"])
         ensure_tag.assert_called()
 
 

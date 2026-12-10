@@ -5,6 +5,11 @@ Please read [CHANGELOG.README.md](CHANGELOG.README.md)!
 
 ## [Unreleased / 未发布]
 
+### Added / 新增
+
+- Added Forge support for Minecraft 26.4.
+<br> 新增 Minecraft 26.4 的 Forge 支持。
+
 ## [1.5.1] - 2026-12-04
 
 ### Changed / 变更

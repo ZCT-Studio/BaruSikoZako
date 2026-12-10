@@ -453,6 +453,7 @@ for ((loader, version) in versions) {
             "26.1.2" -> mapOf("min_format" to listOf(101, 1), "max_format" to 101)
             "26.2" -> mapOf("min_format" to listOf(107, 1), "max_format" to 107)
             "26.3" -> mapOf("min_format" to 121, "max_format" to 121)
+            "26.4" -> mapOf("min_format" to 104, "max_format" to 129)
             else -> error("Missing Forge resource pack metadata for Minecraft $minecraft")
         }
         val pack = mapOf("description" to "BaruSikoZako resources") + formats

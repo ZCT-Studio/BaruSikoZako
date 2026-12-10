@@ -139,26 +139,25 @@ def resolve_tag_commit(api_base, repo, ref_obj, auth):
 
 
 def ensure_git_tag(repo, tag, commit_sha, auth, *, api_base=None):
-    """创建或幂等校验 Git Tag；指向不同提交时直接报错，禁止强制覆盖。"""
+    """返回指向当前提交的版本标签，冲突时依次尝试 #2、#3。"""
     api_base = (api_base or github_api_url()).rstrip("/")
-    full_ref = f"refs/tags/{tag}"
-    existing = github_request(f"{api_base}/repos/{repo}/git/ref/tags/{quote(tag, safe='/')}",
-                              auth=auth, allow_missing=True)
-    matched = None
-    if isinstance(existing, dict) and existing.get("ref") == full_ref:
-        matched = existing
-    elif isinstance(existing, list):
-        matched = next((item for item in existing if item.get("ref") == full_ref), None)
-    if matched is not None:
-        target_sha = resolve_tag_commit(api_base, repo, matched, auth)
-        if target_sha.lower() == commit_sha.lower():
-            print(f"Tag {tag} already points to {commit_sha}")
-            return False
-        raise ValueError(f"Tag {tag} already exists and points to {target_sha}, refusing to overwrite with {commit_sha}")
-    github_request(f"{api_base}/repos/{repo}/git/refs", "POST", auth=auth,
-                   payload={"ref": full_ref, "sha": commit_sha})
-    print(f"Created tag {tag} -> {commit_sha}")
-    return True
+    suffix = 1
+    while True:
+        candidate = tag if suffix == 1 else f"{tag}#{suffix}"
+        full_ref = f"refs/tags/{candidate}"
+        existing = github_request(f"{api_base}/repos/{repo}/git/ref/tags/{quote(candidate, safe='/')}",
+                                  auth=auth, allow_missing=True)
+        refs = existing if isinstance(existing, list) else [existing]
+        matched = next((item for item in refs if item and item.get("ref") == full_ref), None)
+        if matched is None:
+            github_request(f"{api_base}/repos/{repo}/git/refs", "POST", auth=auth,
+                           payload={"ref": full_ref, "sha": commit_sha})
+            print(f"Created tag {candidate} -> {commit_sha}")
+            return candidate
+        if resolve_tag_commit(api_base, repo, matched, auth).lower() == commit_sha.lower():
+            print(f"Tag {candidate} already points to {commit_sha}")
+            return candidate
+        suffix += 1
 
 
 def format_time_tag(commit_sha, now=None):
@@ -229,16 +228,14 @@ def publish_tags_and_github_releases(plan, all_entries, *, now=None):
     auth = ("Authorization", "Bearer " + env("GITHUB_TOKEN"))
     api_base = github_api_url()
 
-    created_tags = []
-    # 先校验并创建全部组件版本 Tag，避免冲突时留下半成品状态
-    for entry in component_entries:
-        ensure_git_tag(repo, entry["tag"], commit_sha, auth, api_base=api_base)
-        created_tags.append(entry["tag"])
-
+    component_entries = [
+        {**entry, "tag": ensure_git_tag(repo, entry["tag"], commit_sha, auth, api_base=api_base)}
+        for entry in component_entries
+    ]
+    created_tags = [entry["tag"] for entry in component_entries]
     if create_time_tag:
         time_tag = format_time_tag(commit_sha, now=now)
-        ensure_git_tag(repo, time_tag, commit_sha, auth, api_base=api_base)
-        created_tags.append(time_tag)
+        created_tags.append(ensure_git_tag(repo, time_tag, commit_sha, auth, api_base=api_base))
 
     if plan.get("github_release", False) and component_entries:
         ordered = ordered_storefront(all_entries)
@@ -265,10 +262,14 @@ def publish_tags_and_github_releases(plan, all_entries, *, now=None):
 def assets(plan, directory, skip_missing=False):
     seen = set()
     for job in plan["jobs"]:
+        target_directory = directory / f'target-{job["target"]}'
+        # download-artifact extracts a single match directly into its destination.
+        if len(plan["jobs"]) == 1 and not target_directory.exists():
+            target_directory = directory
         for entry in job["assets"]:
             files = []
             for name in entry["paths"]:
-                file = directory / f'target-{job["target"]}' / name
+                file = target_directory / name
                 if skip_missing and not file.exists():
                     continue
                 if (file.name in seen or not file.is_file() or not file.name.endswith(f'+{job["target"]}.jar') or
