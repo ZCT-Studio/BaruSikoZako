@@ -48,6 +48,8 @@ BaruSikoZako（杂鱼备份）是一个使用起来简单、具有丰富扩展�
 
 支持 Minecraft 1.20.1、1.21.1、1.21.10、1.21.11、26.1.2、26.2 和 26.3，具体版本与加载器组合以实际发行文件为准。
 
+Minecraft 1.20.1 的 NeoForge 用户使用带 `+forge1.20.1` 后缀的发行文件。
+
 | Minecraft 版本 | Java 版本 |
 | --- | --- |
 | 1.20.1 | Java 17 |
@@ -251,6 +253,8 @@ Snapshots are published atomically under a repository lock. Rollback requests ar
 - NeoForge
 
 Supports Minecraft 1.20.1, 1.21.1, 1.21.10, 1.21.11, 26.1.2, 26.2 and 26.3. Available Minecraft and loader combinations depend on the actual release artifacts.
+
+For NeoForge on Minecraft 1.20.1, use the release files with the `+forge1.20.1` suffix.
 
 | Minecraft version | Java version |
 | --- | --- |

@@ -39,6 +39,8 @@ def storefront_loaders(job):
     elif target_loader == "fml":
         valid = (job["target"] == target_loader + job["game"]
                  and set(loaders) == {"forge", "neoforge"})
+    elif target_loader == "forge" and job["game"] == "1.20.1":
+        valid = job["target"] == "forge1.20.1" and set(loaders) <= {"forge", "neoforge"}
     else:
         valid = (job["target"] == target_loader + job["game"] and loaders[0] == target_loader
                  and (len(loaders) == 1 or set(loaders) == {"fabric", "quilt"}))

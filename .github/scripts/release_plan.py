@@ -250,6 +250,8 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
     units = []
     for game in sorted({game for game, _ in selected}):
         members = sorted(platform for (candidate, platform) in selected if candidate == game)
+        if game == "1.20.1" and "forge" in members and "neoforge" in members:
+            members.remove("neoforge")
         merge_members = [platform for platform in members if platform in MERGE_LOADERS]
         if merge_fml_build:
             fml_members = [platform for platform in members if platform in FML_LOADERS]
@@ -275,6 +277,8 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
             merged = len(platforms) > 1
             loader = ("fml" if merge_fml_build else "universal") if merged else platforms[0]
             unit_target = loader + game
+            neo_via_forge = (unit_target == "forge1.20.1" and (game, "neoforge") in selected
+                             and "neoforge" not in excluded_loaders)
             versions = resolve(current, platforms[0], game)
             if merged:
                 for platform in platforms[1:]:
@@ -284,7 +288,8 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
             zstd = bundled_zstd_version(current, platforms[0], game)
             previous_zstd = bundled_zstd_version(previous, platforms[0], game) if catalog_changed and previous else None
             if build_targets:
-                requested = "no-build" not in flags and unit_target in build_targets
+                requested = "no-build" not in flags and (
+                    unit_target in build_targets or (neo_via_forge and "neoforge1.20.1" in build_targets))
                 automatic = False
             else:
                 requested = "no-build" not in flags and (
@@ -297,13 +302,14 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
                 if build["assets"]:
                     build_jobs[build["target"]] = build
             loader_excluded = loader in excluded_loaders or any(platform in excluded_loaders for platform in platforms)
-            if loader_excluded:
+            if loader_excluded and not neo_via_forge:
                 continue
             if release_targets:
                 quilt_via_fabric = (platforms == ["quilt"] and ("fabric" + game) in release_targets
                                     and ("quilt" + game) not in release_targets
                                     and "fabric" not in excluded_loaders)
-                if unit_target not in release_targets and not quilt_via_fabric:
+                if (unit_target not in release_targets and not quilt_via_fabric
+                        and not (neo_via_forge and "neoforge1.20.1" in release_targets)):
                     continue
             bypass_tier = "release-all" in flags
             if not allow_release or (not bypass_tier and narrowed and tier not in narrowed):
@@ -316,7 +322,8 @@ def plan(current, release_table, previous, message, changed, markdown="", *, api
                 loader_group = (loader if merged else
                                 "fabric" if platforms[0] in ("fabric", "quilt") else platforms[0])
                 key = (game, loader_group, tuple(versions.items()), zstd, emitted)
-                grouped.setdefault(key, []).append((platforms, loader))
+                release_platforms = ([] if loader_excluded else platforms) + (["neoforge"] if neo_via_forge else [])
+                grouped.setdefault(key, []).append((release_platforms, loader))
 
     for (game, _, version_entries, _, emitted), members in grouped.items():
         versions = dict(version_entries)

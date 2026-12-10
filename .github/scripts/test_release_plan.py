@@ -785,6 +785,18 @@ class TestNewReleaseFlagsAndTags(unittest.TestCase):
         self.assertFalse(any("fabric" in job["platforms"] for job in no_fabric["jobs"]))
         self.assertTrue(any("forge" in job["platforms"] for job in no_fabric["jobs"]))
 
+    def test_neoforge_1201_reuses_forge_release_artifacts(self):
+        self.releases["versions"]["1.20.1"]["lts"].append("neoforge")
+        message = "[force-release] [release-target-neoforge1.20.1]"
+        for exclusions, platforms in (("", ["forge", "neoforge"]),
+                                      (" [no-targets-forge]", ["neoforge"])):
+            with self.subTest(exclusions=exclusions):
+                result = plan(self.versions, self.releases, self.prev_versions,
+                              message + exclusions, [], self.notes, api_markdown=self.api_notes)
+                for key in ("jobs", "build_jobs"):
+                    self.assertEqual([(job["target"], job["platforms"]) for job in result[key]],
+                                     [("forge1.20.1", platforms)])
+
     def test_snapshot_uses_unreleased_changelog_and_marks_prerelease(self):
         snap_versions = {
             "mod": {"version": "1.6.0-snapshot.1", "overrides": {}},
