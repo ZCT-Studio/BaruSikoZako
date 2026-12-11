@@ -8,7 +8,7 @@
     ],
     "homepage": "https://modrinth.com/mod/barusikozako",
     "sources": "https://github.com/ZCT-Studio/BaruSikoZako",
-    "issues": "https://github.com/ZCT-Studio/BaruSikoZako/issues/new?title=%5BMod%5D%7C"
+    "issues": "https://github.com/ZCT-Studio/BaruSikoZako/issues/new/choose"
   },
   "api": {
     "description": "Public API for integrating with BaruSikoZako\n杂鱼备份的拓展接口",
@@ -17,7 +17,7 @@
     ],
     "homepage": "https://modrinth.com/mod/barusikozako-api",
     "sources": "https://github.com/ZCT-Studio/BaruSikoZako/tree/main/api",
-    "issues": "https://github.com/ZCT-Studio/BaruSikoZako/issues/new?title=%5BAPI%5D%7C"
+    "issues": "https://github.com/ZCT-Studio/BaruSikoZako/issues/new/choose"
   },
   "backend": {
     "zstd": {
@@ -28,7 +28,7 @@
       ],
       "homepage": "https://modrinth.com/mod/barusikozako",
       "sources": "https://github.com/ZCT-Studio/BaruSikoZako/tree/main/backends/zstd",
-      "issues": "https://github.com/ZCT-Studio/BaruSikoZako/issues/new?title=%5BBackend-Zstd%5D%7C"
+      "issues": "https://github.com/ZCT-Studio/BaruSikoZako/issues/new/choose"
     }
   }
 }
