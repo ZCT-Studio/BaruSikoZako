@@ -176,6 +176,8 @@ java -jar mod.jar -w world status
 
 ## 开发与扩展
 
+PR 修改未发布日志时，必须按本 PR 编号写片段，例如 `changelogs/unreleased/pr42.fixed.md` 或 `changelogs/unreleased/pr42.added.md`。公共 API 片段放在 `changelogs/unreleased/api/`。直接提交也建议用片段，没有 PR 编号时可直接更新 Unreleased。运行 `python changelogs/unreleased/0.merge_changelogs` 可归并片段并为 `[Issue#1]`、`[PR#2]` 生成链接。详见[更新日志规则](CHANGELOG.README.md)。
+
 BaruSikoZako 提供可替换的存储后端与公开集成接口。
 
 - **后端 SPI：** 实现并注册自定义存储后端。
@@ -381,6 +383,8 @@ Set `schedule.intervalSeconds` in `server.yml` to enable scheduled backups. Use 
 In standalone mode, the game root is automatically derived from the world location. Existing game configuration takes priority, with `<game root>/standalone/` used as a fallback.
 
 ## Development and extensibility
+
+Pull requests that change Unreleased must use fragments named after the PR number, such as `changelogs/unreleased/pr42.fixed.md` or `changelogs/unreleased/pr42.added.md`. Put public API fragments under `changelogs/unreleased/api/`. Direct commits should also use fragments when a PR number is available and may edit Unreleased directly without one. Run `python changelogs/unreleased/0.merge_changelogs` to merge fragments and generate links for `[Issue#1]` and `[PR#2]`. See the [changelog guide](CHANGELOG.README.md).
 
 BaruSikoZako provides pluggable storage backends and public integration interfaces.
 

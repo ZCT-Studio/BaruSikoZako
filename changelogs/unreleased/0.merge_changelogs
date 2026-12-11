@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 ZCT Studio
+
+"""Merge pending mod and API changelog fragments into Unreleased."""
+
+import argparse
+import re
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PENDING = "changelogs/unreleased"
+UNRELEASED = "## [Unreleased / 未发布]"
+CATEGORIES = {
+    "added": "Added / 新增",
+    "changed": "Changed / 变更",
+    "deprecated": "Deprecated / 弃用",
+    "removed": "Removed / 移除",
+    "fixed": "Fixed / 修复",
+    "security": "Security / 安全",
+}
+TARGETS = {"": "CHANGELOG.md", "api/": "CHANGELOG.API.md"}
+FILENAME = re.compile(
+    r"pr(?P<number>[1-9]\d*)\.(?P<category>" + "|".join(CATEGORIES) + r")\.md"
+)
+REFERENCE = re.compile(r"(?<!!)\[(Issue|PR)#([1-9]\d*)\](?![(:])")
+DEFINITION = re.compile(r"(?m)^\[([^\]\n]+)\]:[^\n]*$")
+
+
+def split_unreleased(text):
+    header = re.search(r"(?m)^" + re.escape(UNRELEASED) + r"$", text)
+    if not header:
+        raise ValueError("Missing Unreleased heading")
+    start = header.end()
+    next_version = re.search(r"(?m)^## ", text[start:])
+    end = start + next_version.start() if next_version else len(text)
+    return text[:start], text[start:end], text[end:]
+
+
+def merge(text, fragments):
+    before, current, after = split_unreleased(text)
+    definitions = {match[1]: match[0] for match in DEFINITION.finditer(current)}
+    sections = re.split(r"(?m)^### (.+)$", DEFINITION.sub("", current))
+    intro = sections[0].strip()
+    by_heading = {heading: contents.strip() for heading, contents in zip(sections[1::2], sections[2::2])}
+    unknown = by_heading.keys() - CATEGORIES.values()
+    if unknown:
+        raise ValueError(f"Unknown Unreleased headings: {', '.join(sorted(unknown))}")
+    for category, contents in fragments:
+        heading = CATEGORIES[category]
+        previous = by_heading.get(heading, "")
+        if not re.search(r"(?:^|\n\n)" + re.escape(contents) + r"(?:$|\n\n)", previous):
+            by_heading[heading] = "\n\n".join(filter(None, (previous, contents)))
+    blocks = [intro] if intro else []
+    for heading in CATEGORIES.values():
+        if by_heading.get(heading):
+            blocks.append(f"### {heading}\n\n{by_heading[heading]}")
+    body = "\n\n".join(blocks)
+    for kind, number in REFERENCE.findall(body):
+        label = f"{kind}#{number}"
+        endpoint = "issues" if kind == "Issue" else "pull"
+        definitions[label] = f"[{label}]: https://github.com/ZCT-Studio/BaruSikoZako/{endpoint}/{number}"
+    if definitions:
+        body = "\n\n".join(filter(None, (body, "\n".join(definitions.values()))))
+    return before + ("\n\n" + body if body else "") + ("\n\n" + after if after else "\n")
+
+
+def fragment_name(path):
+    match = FILENAME.fullmatch(path.name)
+    if not match:
+        raise ValueError(f"Invalid changelog fragment name: {path}")
+    return int(match["number"]), match["category"]
+
+
+def merge_pending():
+    plans = []
+    for subdir, target in TARGETS.items():
+        folder = ROOT / PENDING / subdir
+        entries = []
+        for path in folder.glob("*.md"):
+            number, category = fragment_name(path)
+            contents = path.read_text(encoding="utf-8").strip()
+            if not contents.startswith("- ") or re.search(r"(?m)^#{1,3} ", contents) or DEFINITION.search(contents):
+                raise ValueError(f"Expected changelog bullets without headings or link definitions: {path}")
+            entries.append((number, category, contents, path))
+        entries.sort()
+        changelog = ROOT / target
+        original = changelog.read_text(encoding="utf-8")
+        updated = merge(original, [(category, contents) for _, category, contents, _ in entries])
+        plans.append((changelog, original, updated, [path for _, _, _, path in entries]))
+    for changelog, original, updated, paths in plans:
+        if updated != original:
+            changelog.write_text(updated, encoding="utf-8")
+        for path in paths:
+            path.unlink()
+        print(f"{changelog.name}: merged {len(paths)} fragment(s)")
+
+
+def git(*args):
+    return subprocess.check_output(
+        ["git", *args], cwd=ROOT, encoding="utf-8",
+    )
+
+
+def check_pr(base, number):
+    changed = git("diff", "--name-only", "-z", "--no-renames", base, "HEAD", "--", *TARGETS.values(), PENDING)
+    for name in filter(None, changed.split("\0")):
+        if name in TARGETS.values():
+            old = split_unreleased(git("show", f"{base}:{name}"))[1]
+            new = split_unreleased((ROOT / name).read_text(encoding="utf-8"))[1]
+            if old.strip() != new.strip():
+                raise ValueError(f"Use a pr{number}.<category>.md fragment instead of editing {name} Unreleased")
+        elif name.endswith(".md"):
+            local = name.removeprefix(f"{PENDING}/")
+            subdir, _, filename = local.rpartition("/")
+            path = ROOT / name
+            if (subdir and subdir + "/" not in TARGETS) or not path.is_file() or fragment_name(Path(filename))[0] != number:
+                raise ValueError(f"Invalid changelog fragment for PR #{number}: {name}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-pr", nargs=2, metavar=("BASE_SHA", "PR_NUMBER"))
+    args = parser.parse_args()
+    try:
+        if args.check_pr:
+            base, number = args.check_pr
+            check_pr(base, int(number))
+        else:
+            merge_pending()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

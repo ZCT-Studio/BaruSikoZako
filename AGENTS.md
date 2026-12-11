@@ -52,74 +52,15 @@
 
 ## Changelog 规则
 
-> 本文件记录**面向用户**的改动，内容会直接用于 Modrinth 和 CurseForge 的发布说明。
-> 纯内部的调整（重构、构建配置、文档整理等）不在此列出。
+- 只记录面向用户的改动。纯重构、构建配置和文档整理不记。
+- **PR 必须使用自己的 PR 编号写未发布片段**。例如 PR #42 的主模组或内置后端的修复写到 `changelogs/unreleased/pr42.fixed.md`，新增写到 `changelogs/unreleased/pr42.added.md`。同一个分类内的多条改动写在同一个文件。
+- 公共 API 片段写到 `changelogs/unreleased/api/`，使用同样的文件名规则，并合并到 `CHANGELOG.API.md`。
+- 直接提交也建议使用片段。若没有 PR 编号，可以直接更新对应 changelog 的 `## [Unreleased / 未发布]`。
+- 片段只放条目。每条先用 `- ` 写英文，下一行用 `<br> ` 写简体中文。缺失翻译可用 `[TODO]`，两种语言不能同时缺失，发布前补齐。
+- 分类顺序为 Added / 新增、Changed / 变更、Deprecated / 弃用、Removed / 移除、Fixed / 修复、Security / 安全。性能优化记入 Changed，空分类省略。
+- 关联项写成 `[Issue#1]` 或 `[PR#2]`，由脚本在 Unreleased 末尾生成链接定义。
+- 在仓库根目录运行 `python changelogs/unreleased/0.merge_changelogs`，将片段合入对应的 Unreleased 并移除已合并片段。维护者在直接提交时运行合并，发布前完成这一步。
+- 发布时保留 Unreleased 占位并将本次内容移至 `## [版本号] - YYYY-MM-DD`。版本号与项目配置一致，已发布条目仅可纠错，创建或移动 Git 标签须显式授权。
+- 维护结束后可将旧版移至 `changelogs/v<major>/<major>.<minor>.md` 或 `changelogs/;api/v<major>/<major>.<minor>.md`。保留原版本号、日期、双语条目及引用，并确认不破坏 CI 的发布说明提取。
 
-- 主模组与内置后端的改动写入 `CHANGELOG.md`
-- 公共 API 的改动写入 `CHANGELOG.API.md`，与主模组独立维护版本条目
-- `CHANGELOG.API.md` 同样使用双语格式、`Unreleased` 占位与版本标题
-
-### 格式要求
-
-- 采用双语格式，基于 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 和 [语义化版本](https://semver.org/lang/zh-CN/)
-- 分类按顺序排列，空分类省略：**Added / 新增**, **Changed / 变更**, **Deprecated / 弃用**, **Removed / 移除**, **Fixed / 修复**, **Security / 安全**
-- 性能优化归入 **Changed / 变更**
-- **每条变更必须包含两行语言：英文在前，简体中文在后**
-- 用 `<br>` 分隔两行（第二行开头）
-- 缺失翻译用 `[TODO]` 占位；常规开发提交可含 `[TODO]`
-- 两种语言完成后必须语义一致
-- **同一条目不得两语言都是 `[TODO]`**
-- 变更聚焦用户可见功能，不记内部实现细节
-
-### 版本标题结构
-
-- 版本标题用 Markdown 二级标题（`##`），格式：`## [版本号] - YYYY-MM-DD`
-- 保留 `## [Unreleased / 未发布]` 占位最新开发变更
-- 发版时将 Unreleased 移至对应版本标题下
-- 不用引用块包裹版本标题
-- 保持 CI 能自动提取的格式
-
-### 示例
-
-**双语完整：**
-```markdown
-- Added new teleport feature.
-<br> 新增传送功能。
-```
-
-**仅英文：**
-```markdown
-- Added new teleport feature.
-<br> [TODO]
-```
-
-**仅中文：**
-```markdown
-- [TODO]
-<br> 新增传送功能。
-```
-
-**无效（禁止）：**
-```markdown
-- [TODO]
-<br> [TODO]
-```
-
-### 版本发布要求
-
-- 发版前完成该版本所有 `[TODO]` 翻译
-- 发布版本号与项目版本配置一致
-- 不修改已发布的 changelog 条目（除非纠错）
-- 不自行创建或移动 Git 标签（需显式授权）
-
-### 归档规则
-
-- 旧版本按主/次版本号归档至 `changelogs/v<major>/<major>.<minor>.md`
-  - 例：`changelogs/v1/1.0.md`
-- 旧 API 版本按主/次版本号归档至 `changelogs/;api/v<major>/<major>.<minor>.md`
-  - 例：`changelogs/;api/v1/1.0.md`
-- 当前开发系列分别保留在 `CHANGELOG.md` 与 `CHANGELOG.API.md`
-- 仅在维护结束后归档
-- 归档保留原版本号、发布日期、双语条目
-- 不在当前 changelog 中重复归档条目
-- 归档不得破坏 CI 的发布说明提取
+详见 [CHANGELOG.README.md](CHANGELOG.README.md)。
