@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 ZCT Studio
+
+def categories = [added:'Added / 新增', changed:'Changed / 变更', deprecated:'Deprecated / 弃用', removed:'Removed / 移除', fixed:'Fixed / 修复', security:'Security / 安全']
+def pending = rootProject.file('changelogs/unreleased')
+def targets = [(pending): rootProject.file('CHANGELOG.md'), (new File(pending, 'api')): rootProject.file('CHANGELOG.API.md')]
+def filename = ~/pr([1-9]\d*)\.(added|changed|deprecated|removed|fixed|security)\.md/
+def definition = ~/(?m)^\[([^\]\n]+)\]:[^\n]*$/
+def reference = ~/(?<!!)\[(Issue|PR)#([1-9]\d*)\](?![(:])/
+def splitUnreleased = { String text ->
+    def heading = text =~ /(?m)^## \[Unreleased \/ 未发布\]\r?$/
+    if (!heading.find()) throw new GradleException('Missing Unreleased heading')
+    int start = heading.end()
+    def next = text.substring(start) =~ /(?m)^## /
+    int end = next.find() ? start + next.start() : text.length()
+    [text.substring(0,start), text.substring(start,end), text.substring(end)]
+}
+def parseFragment = { File f ->
+    def match = filename.matcher(f.name)
+    if (!match.matches()) throw new GradleException("Invalid changelog fragment name: $f")
+    def contents = f.getText('UTF-8').replace('\r\n','\n').trim()
+    if (!contents.startsWith('- ') || (contents =~ /(?m)^#{1,3} /).find() || definition.matcher(contents).find())
+        throw new GradleException("Expected changelog bullets without headings or link definitions: $f")
+    [number: new BigInteger(match.group(1)), category: match.group(2), contents: contents, file: f]
+}
+def planMerge = { File folder, File changelog ->
+    def entries = (folder.listFiles() ?: []).findAll { it.isFile() && it.name.endsWith('.md') }.collect(parseFragment)
+    entries.sort { a,b -> (a.number <=> b.number) ?: (a.category <=> b.category) }
+    def parts = splitUnreleased(changelog.getText('UTF-8').replace('\r\n','\n'))
+    def definitions = [:]
+    def matcher = definition.matcher(parts[1])
+    while (matcher.find()) definitions[matcher.group(1)] = matcher.group()
+    def clean = definition.matcher(parts[1]).replaceAll('')
+    def headings = clean =~ /(?m)^### (.+)$/
+    def positions = []
+    while (headings.find()) positions << [name:headings.group(1), start:headings.start(), end:headings.end()]
+    def intro = clean.substring(0, positions ? positions[0].start : clean.length()).trim()
+    def byHeading = [:]
+    positions.eachWithIndex { h,i ->
+        if (!categories.containsValue(h.name)) throw new GradleException('Unknown Unreleased heading: ' + h.name)
+        byHeading[h.name] = clean.substring(h.end, i+1 < positions.size() ? positions[i+1].start : clean.length()).trim()
+    }
+    entries.each { e ->
+        def heading = categories[e.category]
+        def previous = byHeading[heading] ?: ''
+        if (!(('\n\n'+previous+'\n\n').contains('\n\n'+e.contents+'\n\n')))
+            byHeading[heading] = [previous,e.contents].findAll { it }.join('\n\n')
+    }
+    def blocks = intro ? [intro] : []
+    categories.values().each { h -> if (byHeading[h]) blocks << ('### '+h+'\n\n'+byHeading[h]) }
+    def body = blocks.join('\n\n')
+    matcher = reference.matcher(body)
+    while (matcher.find()) {
+        def kind = matcher.group(1)
+        def number = matcher.group(2)
+        def label = "$kind#$number".toString()
+        definitions[label] = "[$label]: https://github.com/ZCT-Studio/BaruSikoZako/" + (kind == 'Issue' ? 'issues' : 'pull') + "/$number"
+    }
+    if (definitions) body = [body, definitions.values().join('\n')].findAll { it }.join('\n\n')
+    [changelog: changelog, text: parts[0] + (body ? '\n\n'+body : '') + (parts[2] ? '\n\n'+parts[2] : '\n'), entries: entries]
+}
+tasks.register('mergeChangelogs') {
+    group = 'documentation'
+    description = 'Merge pending changelog fragments into Unreleased'
+    doLast {
+        def plans = targets.collect { folder, changelog -> planMerge(folder, changelog) }
+        plans.each { plan ->
+            if (plan.changelog.getText('UTF-8') != plan.text) plan.changelog.setText(plan.text,'UTF-8')
+            plan.entries.each { if (!it.file.delete()) throw new GradleException('Cannot delete '+it.file) }
+            logger.lifecycle(plan.changelog.name+': merged '+plan.entries.size()+' fragment(s)')
+        }
+    }
+}
+tasks.register('previewChangelogs') {
+    group = 'documentation'
+    description = 'Preview merged changelog without changing files'
+    doLast { targets.each { folder, changelog -> logger.lifecycle(changelog.name+'\n'+planMerge(folder, changelog).text) } }
+}
+tasks.register('checkChangelogs') {
+    group = 'verification'
+    description = 'Validate changelog changes for a pull request'
+    doLast {
+        def base = providers.gradleProperty('baseSha').orNull
+        def number = providers.gradleProperty('prNumber').orNull
+        if (!base || !(number ==~ /[1-9]\d*/)) throw new GradleException('Specify -PbaseSha and -PprNumber')
+        def git = { List args ->
+            def output = new ByteArrayOutputStream()
+            def process = new ProcessBuilder(['git'] + args).directory(rootProject.projectDir).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+            process.inputStream.withCloseable { it.transferTo(output) }
+            if (process.waitFor() != 0) throw new GradleException('Git command failed: '+args.join(' '))
+            output.toString('UTF-8')
+        }
+        git(['diff','--name-only','-z','--no-renames',base,'HEAD','--','CHANGELOG.md','CHANGELOG.API.md','changelogs/unreleased']).split('\u0000').findAll { it }.each { name ->
+            if (name in ['CHANGELOG.md','CHANGELOG.API.md']) {
+                def changelog = rootProject.file(name)
+                if (splitUnreleased(git(['show',base+':'+name]))[1].trim() != splitUnreleased(changelog.getText('UTF-8'))[1].trim())
+                    throw new GradleException("Use a pr$number fragment instead of editing Unreleased")
+            } else if (name.endsWith('.md')) {
+                def f = rootProject.file(name)
+                if (!targets.containsKey(f.parentFile) || !f.isFile() || parseFragment(f).number.toString() != number)
+                    throw new GradleException("Invalid changelog fragment for PR #$number: $name")
+            }
+        }
+    }
+}
