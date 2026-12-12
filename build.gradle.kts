@@ -381,3 +381,5 @@ if (mergeGame != null && mergeLoaders.size >= 2 && hasProperty("mergeJars")) {
         }
     }
 }
+
+apply(from = "gradle/changelog.gradle")
