@@ -44,7 +44,7 @@ val runtimeJava = if (forgeSrg) 17 else if (legacyMinecraft) 21 else 25
 val synchronousSavedData = forgeSrg || minecraft == "1.21.1"
 // NeoForge 26.4 的 FML 会验证模块描述符，裁剪后的 Commons Compress 必须先重定位并移除描述符。
 val isolateBackendCommons = rootProject.hasProperty("mergeJars") || synchronousSavedData ||
-    targetLoader == "forge" || (targetLoader == "neoforge" && minecraft == "26.4")
+    targetLoader == "forge" || (targetLoader == "neoforge" && minecraft == "26.4.1")
 val buildTargets = MinecraftSourcesPlugin.load(project)
 val ownComponents = listOf(":engine:mod-runtime", ":backends:spi", ":platforms:spi", ":engine:core")
 val backendComponents = listOf(":backends:zstd")
@@ -453,7 +453,7 @@ for ((loader, version) in versions) {
             "26.1.2" -> mapOf("min_format" to listOf(101, 1), "max_format" to 101)
             "26.2" -> mapOf("min_format" to listOf(107, 1), "max_format" to 107)
             "26.3" -> mapOf("min_format" to 121, "max_format" to 121)
-            "26.4" -> mapOf("min_format" to 104, "max_format" to 129)
+            "26.4.1" -> mapOf("min_format" to 104, "max_format" to 129)
             else -> error("Missing Forge resource pack metadata for Minecraft $minecraft")
         }
         val pack = mapOf("description" to "BaruSikoZako resources") + formats
