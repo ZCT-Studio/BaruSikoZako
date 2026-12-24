@@ -33,8 +33,9 @@ Write bilingual bullets without category headings or link definitions.
 <br> 片段只写双语条目，省略分类标题和链接定义。
 
 ```markdown
-- Fixed a backup progress display issue. [Issue#1] [PR#2]
+- Fixed a backup progress display issue.
 <br> 修复备份进度显示问题。
+  - [Issue#1] [PR#2]
 ```
 
 Before releasing, run `./gradlew mergeChangelogs` from the repository root and commit the results directly. It merges fragments into the corresponding Unreleased sections and removes the merged files. References such as `[Issue#1]` and `[PR#2]` receive one link definition each at the end of their Unreleased section.
